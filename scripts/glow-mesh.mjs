@@ -4,16 +4,19 @@
 // in linear light and 1/255 of dither. Past the reach the shader returns the background colour without any texture read.
 // Nothing is computed per frame on the CPU (a live change or a fade sets one uniform a frame while it runs).
 //
-// Two layers (plan §4.2):
+// Three layers (plan §4.2):
 //   A, "ring": a child of canvas.primary, under the map (elevation -Infinity, zIndex 1 = just over Foundry's padding shade), so
 //      lighting, darkness, fog and weather treat it as the background. A SIBLING of the level background, never its child, so
-//      moinens-map-parallax's background filter does not wrap it. 4 quads round the map, reach wide (not clipped to the scene's
-//      padding: past the scene's rectangle Foundry clears the board with the same background colour, so a scene without padding
-//      still shows the glow where the view reaches past the map).
+//      moinens-map-parallax's background filter does not wrap it. 4 quads round the map, reach wide. Foundry masks primary to
+//      the canvas rectangle (scene + padding), so A shows in the padding only.
+//   C, "beyond": past the canvas rectangle Foundry draws nothing at all (the board is cleared black). The first child of the
+//      rendered group (under everything, unmasked), a frame round the map like B, opaque, multiplied by the ambient colour;
+//      inside the canvas rectangle primary covers it, so it shows only where the view reaches past the scene and its padding
+//      (on a scene without padding: everywhere past the map).
 //   B, "frame": players over the fog. A child of the rendered group right after the visibility group (over the fog, under the
 //      interface: grid, drawings, templates, token borders), 4 quads covering everything outside the map (far out), multiplied
 //      by the scene's ambient colour itself (darkness), alpha-blended so it can fade when a player's token walks into the padding.
-// Both meshes read the same EdgeTextures.
+// All of them read the same EdgeTextures.
 import { EDGE_N, EDGE_ROWS } from "./analyse.mjs";
 import { smoothShare } from "./core.mjs";
 
@@ -191,8 +194,10 @@ export class EdgeTextures {
 }
 
 export class GlowMesh {
-  /** edges: EdgeTextures (null: the background colour only, a flat mode in layer B); over: layer B */
-  constructor(edges, { over = false } = {}) {
+  /** edges: EdgeTextures (null: the background colour only, a flat mode); over: a frame round the map, far out (B, C);
+   *  beyond: layer C (opaque, under everything) */
+  constructor(edges, { over = false, beyond = false } = {}) {
+    over ||= beyond;
     const P = PIXI;
     this.over = over;
     this.uniforms = {
@@ -204,9 +209,10 @@ export class GlowMesh {
     this.shader = P.Shader.from(VERT, FRAG, this.uniforms);
     this.geometry = new P.Geometry().addAttribute("aVertexPosition", new Float32Array(8), 2).addIndex(new Uint16Array(6));
     this.mesh = new P.Mesh(this.geometry, this.shader);
-    this.mesh.name = over ? "moinens-map-edge-glow-over" : "moinens-map-edge-glow";
+    this.mesh.name = beyond ? "moinens-map-edge-glow-beyond" : over ? "moinens-map-edge-glow-over" : "moinens-map-edge-glow";
     this.mesh.eventMode = "none";
-    if (over) {
+    if (beyond) this.mesh.state.blend = false;
+    else if (over) {
       this.mesh.state.blend = true;
       this.mesh.blendMode = P.BLEND_MODES.NORMAL;
     } else {

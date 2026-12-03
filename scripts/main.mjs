@@ -27,7 +27,7 @@ const SETTLE_MS = 3000;           // moinen-maps' damage plays an entry: read on
 
 /** analyses per map: key -> {pix, an, edges: Map(depth -> edges), bakes: Map(key -> Uint8Array), video} (LRU) */
 const cache = new Map();
-const stats = { analyses: 0, analyseMs: [], bakes: 0, bakeMs: [], meshes: 0, meshesDestroyed: 0, overs: 0, oversDestroyed: 0, transitions: 0, conflicts: 0, liveReads: 0, liveMs: [], liveAsyncMs: [], liveSkipped: 0 };
+const stats = { analyses: 0, analyseMs: [], bakes: 0, bakeMs: [], meshes: 0, meshesDestroyed: 0, overs: 0, oversDestroyed: 0, beyonds: 0, beyondsDestroyed: 0, transitions: 0, conflicts: 0, liveReads: 0, liveMs: [], liveAsyncMs: [], liveSkipped: 0 };
 const pushMs = (arr, ms) => { arr.push(+ms.toFixed(2)); if (arr.length > 50) arr.shift(); };
 
 const state = {
@@ -35,6 +35,7 @@ const state = {
   shownHex: "",
   mesh: null,           // layer A: GlowMesh round the map in the primary group (glow mode), or null
   over: null,           // layer B: GlowMesh over the fog outside the map (players on token-vision scenes), or null
+  beyond: null,         // layer C: GlowMesh past the canvas rectangle (where Foundry draws nothing), or null
   edges: null,          // EdgeTextures both layers read (glow mode), or null
   edgeData: null,       // the bake on them
   overFade: null,       // {from, to, t0, ms}: layer B fading in / out
@@ -239,10 +240,12 @@ function paint(lab) {
 }
 
 /* -------------------------------------------- */
-/*  The glow meshes (A under the fog, B over)   */
+/*  The glow meshes (A, C under the fog, B over) */
 /* -------------------------------------------- */
 
-const meshes = () => [state.mesh, state.over].filter((m) => m && !m.destroyed);
+const meshes = () => [state.mesh, state.over, state.beyond].filter((m) => m && !m.destroyed);
+/** the frames outside the map that follow the background colour themselves (B, C) */
+const frames = () => [state.over, state.beyond].filter((m) => m && !m.destroyed);
 const setAmount = (v) => { for (const m of meshes()) m.amount = v; };
 
 function destroyMesh() {
@@ -261,10 +264,18 @@ function destroyOver() {
   stats.oversDestroyed++;
 }
 
+function destroyBeyond() {
+  if (!state.beyond) return;
+  state.beyond.destroy();
+  state.beyond = null;
+  stats.beyondsDestroyed++;
+}
+
 /** everything of ours off the board (a teardown, mode off) */
 function dropBoard() {
   destroyMesh();
   destroyOver();
+  destroyBeyond();
   state.edges?.destroy();
   state.edges = null;
   state.edgeData = null;
@@ -349,6 +360,29 @@ function ensureOver(d, glow) {
   fadeOver(want ? 1 : 0);
 }
 
+/**
+ * Layer C for decision d: past the canvas rectangle Foundry clears the board black (primary is masked to scene + padding), so
+ * the colour or the glow goes on there: the rendered group's first child, opaque, the same look as B. On a scene without
+ * padding this is the only place the glow shows (for the GM; a player's B covers it).
+ */
+function ensureBeyond(d, glow) {
+  const host = canvas.visibility?.parent, dims = canvas.dimensions;
+  if (!host || !dims || !state.shownHex) { destroyBeyond(); return; }
+  if (!state.beyond || state.beyond.destroyed) {
+    state.beyond = new GlowMesh(ensureEdges(), { beyond: true });
+    stats.beyonds++;
+  }
+  const c = state.beyond;
+  if (c.mesh.parent !== host || host.children[0] !== c.mesh) {
+    c.mesh.parent?.removeChild(c.mesh);
+    host.addChildAt(c.mesh, 0);
+  }
+  c.setRect(dims.sceneRect, (glow ? d.glow.reach : 1) * dims.size);
+  c.setLook({ base: state.shownHex, strength: glow ? d.glow.strength : 0, falloff: falloffIndex(d.glow.falloff), dither: true, ambient: ambientRgb() });
+  c.amount = glow ? (state.mesh?.amount ?? 1) : 0;
+  c.mix = state.edges?.share() ?? 1;
+}
+
 function fadeOver(to) {
   const o = state.over;
   if (!o) return;
@@ -358,9 +392,11 @@ function fadeOver(to) {
   startTicker();
 }
 
-/** layer A is not drawn while layer B covers it fully (it would be under the fog anyway) */
+/** layers A and C are not drawn while layer B covers them fully (they would be under the fog anyway) */
 function syncHidden() {
-  if (state.mesh && !state.mesh.destroyed) state.mesh.mesh.renderable = !(state.over && !state.over.destroyed && state.over.alpha >= 1);
+  const covered = !!(state.over && !state.over.destroyed && state.over.alpha >= 1);
+  if (state.mesh && !state.mesh.destroyed) state.mesh.mesh.renderable = !covered;
+  if (state.beyond && !state.beyond.destroyed) state.beyond.mesh.renderable = !covered;
 }
 
 /** a player's token moved / came / went, the scene's vision changed: A or B again (no re-read) */
@@ -427,7 +463,7 @@ export function refresh(reason = "api") {
     const t = targetNow(), d = t.d, live = reason === "live";
     if (!t.hex) {
       // Foundry's own colour again (mode off, the client switched off, no map)
-      const had = !!state.shownHex || !!state.mesh || !!state.over;
+      const had = !!state.shownHex || !!state.mesh || !!state.over || !!state.beyond;
       state.anim = null;
       resetLive();
       dropBoard();
@@ -449,7 +485,7 @@ export function refresh(reason = "api") {
     } else if (!glow && state.mesh) {
       // glow -> flat: fade the glow out, then drop it
       const m = state.mesh;
-      if (wantsTransition(d)) state.anim = { from: wasShown ?? t.lab, to: t.lab, fadeFrom: m.amount, fadeTo: 0, t0: performance.now(), ms: d.transitionMs, after: () => { if (state.mesh === m) destroyMesh(); if (state.over) state.over.setLook({ strength: 0 }); } };
+      if (wantsTransition(d)) state.anim = { from: wasShown ?? t.lab, to: t.lab, fadeFrom: m.amount, fadeTo: 0, t0: performance.now(), ms: d.transitionMs, after: () => { if (state.mesh === m) destroyMesh(); for (const f of frames()) f.setLook({ strength: 0 }); } };
       else destroyMesh();
     } else if (wantsTransition(d) && (wasShown || (glow && state.mesh.amount < 1))) {
       state.anim = { from: wasShown ?? t.lab, to: t.lab, fadeFrom: glow ? state.mesh.amount : 0, fadeTo: glow ? 1 : 0, t0: performance.now(), ms: d.transitionMs };
@@ -458,6 +494,7 @@ export function refresh(reason = "api") {
     if (state.anim) { startTicker(); frame(); } else paint(t.lab);
     // layer B shows the glow while layer A has one (also while it fades out after a switch to a flat mode)
     ensureOver(d, !!state.mesh);
+    ensureBeyond(d, !!state.mesh);
     syncHidden();
     if (d.fellBack) warnOnce("low", `${MODULE_ID} | low quality on this client: the glow shows as the flat average colour`);
     // a video map: read again once its frames run (the first frame may be black)
@@ -679,8 +716,8 @@ function api() {
     decision,
     /** dev: one live read now ("force": even with nothing over the map; "tick": as the continuous mode does) */
     liveRead,
-    /** dev: counters and timings; the meshes (A, B), the layer, the cache, live */
-    debug: () => ({ stats, cache: [...cache.keys()], shown: state.shownHex, mesh: state.mesh, over: state.over, layer: state.layer, anim: !!state.anim,
+    /** dev: counters and timings; the meshes (A, B, C), the layer, the cache, live */
+    debug: () => ({ stats, cache: [...cache.keys()], shown: state.shownHex, mesh: state.mesh, over: state.over, beyond: state.beyond, layer: state.layer, anim: !!state.anim,
       ticking: !!state.tick, live: { ...state.live, entry: !!state.liveEntry, source: state.source }, colorLib: COLOR_VERSION })
   };
 }
@@ -711,8 +748,8 @@ Hooks.on("createToken", onToken);
 Hooks.on("deleteToken", onToken);
 Hooks.on("updateToken", (doc, changes) => { if (["x", "y", "width", "height", "ownership"].some((k) => k in changes)) onToken(doc); });
 Hooks.on("updateActor", (actor, changes) => { if ("ownership" in changes && !game.user.isGM) onLayerChange(); });
-// layer B multiplies by the scene's ambient itself (layer A gets darkness from Foundry's lighting); every darkness step
-Hooks.on("initializeCanvasEnvironment", () => { if (state.over && !state.over.destroyed) state.over.setLook({ ambient: ambientRgb() }); });
+// layers B and C multiply by the scene's ambient themselves (layer A gets darkness from Foundry's lighting); every darkness step
+Hooks.on("initializeCanvasEnvironment", () => { const a = ambientRgb(); for (const f of frames()) f.setLook({ ambient: a }); });
 // live: tiles (a drawn tile has its texture), moinen-maps' damage
 const onTile = (x) => { const doc = x?.document ?? x; if (doc?.parent?.id === canvas?.scene?.id) scheduleRead("tile"); };
 for (const h of ["createTile", "updateTile", "deleteTile", "drawTile"]) Hooks.on(h, onTile);

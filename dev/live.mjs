@@ -4,7 +4,8 @@
 //   G.scenes()                          scenes with a map picture: [{id, name, src, w, h, padding}]
 //   await G.show(id)                    view a scene, wait for the canvas
 //   await G.mode(mode, preset?)         world mode / preset (GM; the test world only)
-//   await G.mesh({n, which})            GPU ms of a glow mesh's own draw (which "A" ring / "B" over the fog; timer query round it,
+//   await G.mesh({n, which})            GPU ms of a glow mesh's own draw (which "A" ring / "B" over the fog / "C" past the canvas
+//                                       rectangle; timer query round it,
 //                                       batch flushed), median / p95
 //   G.layer()                           this client's layer, B's alpha, A drawn?, the rendered group's children in order
 //   await G.liveCost({n, kind})         n live reads (CPU ms each: draw, read back, analyse, bake) + long tasks meanwhile
@@ -47,7 +48,7 @@ export async function mode(m, preset = null) {
 
 /** GPU time of the glow mesh's draw (its _render wrapped in a timer query, the batch flushed round it) over n stepped frames */
 export async function mesh({ n = 120, which = "A" } = {}) {
-  const dbg = API().debug(), m = (which === "B" ? dbg.over : dbg.mesh)?.mesh;
+  const dbg = API().debug(), m = (which === "B" ? dbg.over : which === "C" ? dbg.beyond : dbg.mesh)?.mesh;
   if (!m) return null;
   const R = canvas.app.renderer, gl = R.gl, ext = gl.getExtension("EXT_disjoint_timer_query_webgl2");
   if (!ext) return { error: "no EXT_disjoint_timer_query_webgl2" };
@@ -135,6 +136,7 @@ export function glCounts() {
     buffers: Object.keys(R.buffer?.managedBuffers ?? {}).length,
     meshInPrimary: canvas.primary.children.filter((c) => c.name === ID).length,
     overInRendered: (canvas.visibility?.parent?.children ?? []).filter((c) => c.name === `${ID}-over`).length,
+    beyondInRendered: (canvas.visibility?.parent?.children ?? []).filter((c) => c.name === `${ID}-beyond`).length,
     tickers: canvas.app.ticker.count,
     stats: { ...API().debug().stats, analyseMs: undefined, bakeMs: undefined }
   };

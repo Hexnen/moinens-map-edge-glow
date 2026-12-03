@@ -51,10 +51,12 @@ are kept on Save.
   the map, only as wide as the glow reaches. The mesh sits under the map in the primary group, so lighting, darkness, fog
   of war and weather treat it like the background. It is a sibling of the map, so filters on the map (e.g. a parallax
   filter) do not wrap it.
-- **Scenes with little or no padding:** the glow is not cut at the scene's padding. Past the scene's rectangle Foundry
-  clears the board with the same background colour, so the glow continues there and shows wherever the view reaches past
-  the map (zoomed out, or panned to an edge: Foundry lets the view go 40 % of a screen past the scene). On a scene with no
-  padding at all this is the only place it shows. Same mesh, no extra cost.
+- **Scenes with little or no padding:** Foundry draws the board only inside the scene and its padding; past that it just
+  clears the screen. The view still goes there when zoomed out or panned to an edge (Foundry lets it go 40 % of a screen
+  past the scene). A second, plain mesh under everything continues the colour and the glow there, so there is no hard edge
+  where the padding ends, and on a scene with no padding at all the glow shows wherever the view reaches past the map. It
+  follows the scene's darkness, and players with fog of war see it only where they would see the padding (see below).
+  Cost: about 0.02 ms of GPU a frame zoomed out (0.05 ms at 2x pixel density), nothing when the view stays on the map.
 
 ### Players and fog of war
 
@@ -69,6 +71,8 @@ outside the map only**:
   so for that player the layer fades out and the colour is drawn under the fog again, as Foundry draws it. It fades back
   in when the token returns to the map.
 - The GM always sees it under the fog (the GM's view is never changed).
+- Anything standing in the padding is covered for players whose tokens are all inside the map, even if one of them could
+  see that far past the edge. Turn the setting off if your scenes use the padding for play.
 
 ### Live
 
