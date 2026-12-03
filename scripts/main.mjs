@@ -99,10 +99,11 @@ function remember(key, entry) {
 }
 
 /** The analysis of a texture (cached; a video is read from its current frame). null when it cannot be read. */
-export function entryOfTexture(tex, src = "", { fresh = false } = {}) {
+export function entryOfTexture(tex, src = "", { fresh = false, cachedOnly = false } = {}) {
   if (!tex || tex === PIXI.Texture.EMPTY || !tex.baseTexture?.valid) return null;
   const key = keyOf(src, tex), video = isVideo(tex);
   if (!fresh && cache.has(key)) { const e = cache.get(key); cache.delete(key); cache.set(key, e); return e; }
+  if (cachedOnly) return null;
   const t0 = performance.now();
   let pix = null;
   try { pix = readTexture(tex, { maxSide: READ_SIDE, cache: false }); } catch (e) { warnOnce("read", e); }
@@ -114,10 +115,10 @@ export function entryOfTexture(tex, src = "", { fresh = false } = {}) {
 }
 
 /** The board's map analysis (null: no map picture or nothing readable) */
-function entryNow({ fresh = false } = {}) {
+function entryNow({ fresh = false, cachedOnly = false } = {}) {
   const mesh = background();
   if (!mesh || mesh.destroyed || !mesh.visible) return null;
-  return entryOfTexture(mesh.texture, canvas.level?.background?.src ?? "", { fresh });
+  return entryOfTexture(mesh.texture, canvas.level?.background?.src ?? "", { fresh, cachedOnly });
 }
 
 /** The baked edge texture of an entry for these glow options and map size (cached per entry) */
@@ -145,10 +146,10 @@ function warnOnce(tag, e) {
 /* -------------------------------------------- */
 
 /** The target of the board now: {d, hex, lab, entry} (hex "" = Foundry's own colour) */
-function targetNow() {
+function targetNow({ cachedOnly = false } = {}) {
   const d = decision();
   if (!canvas?.ready && !canvas?.scene) return { d, hex: "", lab: null, entry: null };
-  const entry = d.mode === "off" ? null : entryNow();
+  const entry = d.mode === "off" ? null : entryNow({ cachedOnly });
   const colors = entry ? flatColors(entry.an, d.tone) : null;
   const h = flatHexFor(d.mode, colors, d.color);
   return { d, hex: h, lab: h ? labOfHex(h) : null, entry };
@@ -164,9 +165,12 @@ function onConfigure(config) {
       return;
     }
     if (!state.shownHex) {
-      const t = targetNow();
-      if (!t.hex) return;
-      startColour(t.d, t.lab);
+      // a map read before gives its colour at once; a new one is read after the board's first frame (canvasReady): until
+      // then the previous scene's colour stays (the transition starts from it), or Foundry's own on the first scene
+      const t = targetNow({ cachedOnly: true });
+      if (t.hex) startColour(t.d, t.lab);
+      else if (t.d.mode !== "off" && state.shown && wantsTransition(t.d)) setShown(state.shown);
+      else return;
     }
     config.backgroundColor = state.shownHex;
   } catch (e) { warnOnce("configure", e); }
@@ -261,10 +265,11 @@ export function refresh(reason = "api") {
       const had = !!state.shownHex || !!state.mesh;
       destroyMesh();
       setShown(null);
-      if (had && reason !== "ready") canvas.environment.initialize();
+      if (had) canvas.environment.initialize();
       return;
     }
-    const wasShown = state.shownHex ? state.shown : null;
+    // from what is on the board: our colour, else Foundry's own (the first scene, a map read only now)
+    const wasShown = state.shownHex ? state.shown : labOfFoundry();
     const glow = d.mode === "glow" && ensureMesh(d, t.entry);
     if (!glow && state.mesh) {
       // glow -> flat: fade the glow out, then drop it
@@ -293,13 +298,19 @@ export function refresh(reason = "api") {
 /*  Lifecycle                                   */
 /* -------------------------------------------- */
 
+/** Foundry's background colour on the board now (OKLab), null when unknown */
+function labOfFoundry() {
+  try { const c = canvas.environment?.colors?.sceneBackground; return c ? labOfHex(c.css) : null; } catch { return null; }
+}
+
 function onDrawPrimary() {
-  // the map is drawn: read it now (before the environment asks for the colour); build the glow faded out, canvasReady
-  // fades it in
+  // a map read before (a scene visited again): its glow is built now, faded out, and canvasReady fades it in. A new map is
+  // read only after the board's first frame, when Foundry has uploaded it to the GPU (reading it here would make us pay
+  // its upload: ~240 ms for a 5k x 6.6k map, a long task)
   try {
     const d = decision();
     if (d.mode === "off") return;
-    const entry = entryNow();
+    const entry = entryNow({ cachedOnly: true });
     if (d.mode === "glow" && entry) {
       if (!state.shownHex) {
         const h = flatHexFor(d.mode, flatColors(entry.an, d.tone), d.color);
@@ -384,7 +395,12 @@ Hooks.once("init", () => {
 Hooks.once("setup", () => Hooks.on("configureCanvasEnvironment", onConfigure));
 Hooks.on("drawPrimaryCanvasGroup", onDrawPrimary);
 Hooks.on("tearDownPrimaryCanvasGroup", onTearDownPrimary);
-Hooks.on("canvasReady", () => refresh("ready"));
+/** fn after the board's next rendered frame (a ticker callback after the render) on the same scene */
+function afterFrame(fn) {
+  const id = canvas.scene?.id, T = canvas.app.ticker;
+  T.addOnce(() => T.addOnce(() => { if (canvas.ready && canvas.scene?.id === id) fn(); }, null, PIXI.UPDATE_PRIORITY.UTILITY), null, PIXI.UPDATE_PRIORITY.UTILITY);
+}
+Hooks.on("canvasReady", () => afterFrame(() => refresh("ready")));
 Hooks.on("updateScene", onUpdateScene);
 Hooks.on("canvasTearDown", () => { if (!game.ready) return; for (const e of cache.values()) if (e.video) cache.delete(e.key); });
 // a context loss frees every GPU object: the reader's shader goes with it

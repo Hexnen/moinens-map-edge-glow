@@ -26,6 +26,8 @@ export class GlowConfig extends HandlebarsApplicationMixin(ApplicationV2) {
 
   /** the values the window shows (the saved ones on first render) */
   #values = null;
+  /** "More" stays open across the re-render a preset change makes */
+  #more = null;
 
   #saved() {
     const g = (k) => game.settings.get(MODULE_ID, k);
@@ -39,7 +41,7 @@ export class GlowConfig extends HandlebarsApplicationMixin(ApplicationV2) {
     const opt = (list, prefix, sel) => list.map((value) => ({ value, label: L(`MMEG.${prefix}.${value}`), selected: value === sel }));
     return Object.assign(ctx, {
       presets: opt(PRESETS, "Preset", v.preset),
-      custom: v.preset === "custom",
+      more: this.#more ?? v.preset === "custom",
       ranges: Object.entries(GLOW_RANGES).map(([key, [min, max, step]]) => ({ key, min, max, step, value: glow[key], label: L(`MMEG.Glow.${key}`), hint: L(`MMEG.Glow.${key}Hint`) })),
       falloffs: opt(FALLOFFS, "Falloff", glow.falloff),
       sides: opt(SIDES, "Sides", glow.sides),
@@ -58,6 +60,7 @@ export class GlowConfig extends HandlebarsApplicationMixin(ApplicationV2) {
   _onRender(context, options) {
     super._onRender(context, options);
     const form = this.element;
+    form.querySelector("details.mmeg-more")?.addEventListener("toggle", (ev) => { this.#more = ev.target.open; });
     let queued = 0;
     const push = () => {
       if (queued) return;
