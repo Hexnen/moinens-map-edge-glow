@@ -16,6 +16,15 @@
 //   B, "frame": players over the fog. A child of the rendered group right after the visibility group (over the fog, under the
 //      interface: grid, drawings, templates, token borders), 4 quads covering everything outside the map (far out), multiplied
 //      by the scene's ambient colour itself (darkness), alpha-blended so it can fade when a player's token walks into the padding.
+//   The seen source (the edge as lit on screen, seen.mjs) is already lit and darkened: B and C then multiply by nothing, and
+//   layer A, which Foundry's lighting multiplies by the padding's illumination (the scene's darkness), escapes it with a fourth
+//   mesh, L, "light": a child of the illumination layer's lights (MAX_COLOR like every light) round the map that raises the
+//   illumination there to the glow's own brightness (max of its channels; 1 under global light), while A draws its colour divided
+//   by that illumination. The product is the glow's colour, even at night: near a lit edge the glow lights the padding (and
+//   whatever stands in it) as the picture would light a wall. Far from the map L falls under the scene's darkness and changes
+//   nothing.
+// A covers the whole padding (out to the canvas rectangle), so the glow never ends at a seam: past its reach A draws the
+// background colour as Foundry does, over Foundry's faint padding shade, and meets layer C at the canvas rectangle.
 // All of them read the same EdgeTextures.
 import { EDGE_N, EDGE_ROWS } from "./analyse.mjs";
 import { smoothShare } from "./core.mjs";
@@ -45,14 +54,23 @@ uniform float uFalloff;   // 0 linear, 1 smooth, 2 exp
 uniform float uDither;    // 0 / 1
 uniform float uAlpha;     // layer B: fades the whole layer; layer A: 1
 uniform vec3 uBase;       // the background colour (sRGB 0..1)
-uniform vec3 uAmbient;    // layer B: the ambient colour (darkness); layer A: white
+uniform vec3 uAmbient;    // layers B, C (the map source): the ambient colour (darkness); layer A and the seen source: white
+uniform float uSeen;      // 1: the seen source (the background colour crossfades with the edges: uBase0 -> uBase1)
+uniform vec3 uBase0;      // the seen source: the previous background colour (sRGB 0..1)
+uniform vec3 uBase1;      // the seen source: the background colour now
+uniform float uOut;       // 0 the colour; 1 "light" (mesh L: the illumination the colour needs); 2 the colour divided by it (A)
+uniform vec3 uIllum;      // the padding's illumination under the scene's darkness (Foundry's baseline; mesh A of the seen source)
+uniform float uForce;     // 1: L raises the illumination to white (global light: Foundry's own is unknown, the padding goes lit)
 const float HALF_PI = 1.5707963;
 
+// linear and exp end with a slope: bent flat from 0.6 of the reach (no line round the glow); smooth ends flat itself
 float fall(float t) {
   t = clamp(t, 0.0, 1.0);
-  if (uFalloff < 0.5) return 1.0 - t;
-  if (uFalloff < 1.5) return 1.0 - t * t * (3.0 - 2.0 * t);
-  return (exp(-3.0 * t) - 0.0497871) / (1.0 - 0.0497871);
+  if (uFalloff > 0.5 && uFalloff < 1.5) return 1.0 - t * t * (3.0 - 2.0 * t);
+  float e = clamp((t - 0.6) / 0.4, 0.0, 1.0);
+  float end = 1.0 - e * e * (3.0 - 2.0 * e);
+  if (uFalloff < 0.5) return (1.0 - t) * end;
+  return (exp(-3.0 * t) - 0.0497871) / (1.0 - 0.0497871) * end;
 }
 
 void main() {
@@ -62,7 +80,8 @@ void main() {
   float d = length(p - clamp(p, uRect.xy, uRect.zw));
   float t = d / uReach;
   float k = uStrength * uAmount * fall(t);
-  vec3 col = uBase;
+  vec3 base = uSeen > 0.5 ? mix(uBase0, uBase1, uMix) : uBase;
+  vec3 col = base;
   if (k > 0.0) {
     // the perimeter position: straight along the sides, round the corners on an arc of radius uRho (continuous, clockwise
     // from the top-left corner; the bake uses the same walk)
@@ -84,10 +103,15 @@ void main() {
     vec2 uv = vec2(s / P, (sqrt(clamp(t, 0.0, 1.0)) * 2.0 + 0.5) / 3.0);
     vec3 edge = texture2D(uEdge1, uv).rgb;
     if (uMix < 1.0) edge = mix(texture2D(uEdge0, uv).rgb, edge, uMix);
-    vec3 lin = mix(pow(uBase, vec3(2.2)), pow(edge, vec3(2.2)), k);
+    vec3 lin = mix(pow(base, vec3(2.2)), pow(edge, vec3(2.2)), k);
     col = pow(lin, vec3(1.0 / 2.2));
   }
   col *= uAmbient;
+  if (uOut > 0.5) {
+    float need = uForce > 0.5 ? 1.0 : max(col.r, max(col.g, col.b));
+    if (uOut < 1.5) { gl_FragColor = vec4(vec3(need), 1.0); return; }
+    col = clamp(col / max(max(uIllum, vec3(need)), vec3(1.0 / 255.0)), 0.0, 1.0);
+  }
   float n = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
   col += (n - 0.5) / 255.0 * uDither;
   gl_FragColor = vec4(col * uAlpha, uAlpha);
@@ -166,6 +190,8 @@ export class EdgeTextures {
     });
     this.from = make();
     this.to = make();
+    this.base0 = new Float32Array(3);   // the seen source's background colour: the one faded from, the one shown (sRGB 0..1)
+    this.base1 = new Float32Array(3);
     this.t0 = 0;
     this.ms = 0;
     this.has = false;
@@ -174,15 +200,18 @@ export class EdgeTextures {
   /** share of the new bake shown at time now (1: no fade running) */
   share(now = performance.now()) { return smoothShare(now - this.t0, this.ms); }
 
-  set(data, ms = 0, now = performance.now()) {
+  /** base: the seen source's background colour ([r, g, b] sRGB 0..1), crossfaded with the edges; omitted: kept */
+  set(data, ms = 0, now = performance.now(), base = null) {
     const from = this.from.baseTexture, to = this.to.baseTexture;
     if (this.has && ms > 0) {
       const m = this.share(now), a = from.resource.data, b = to.resource.data;
       if (m >= 1) a.set(b);
       else for (let i = 0; i < a.length; i++) a[i] = Math.round(a[i] + (b[i] - a[i]) * m);
+      for (let k = 0; k < 3; k++) this.base0[k] += (this.base1[k] - this.base0[k]) * Math.min(1, m);
       from.update();
       this.t0 = now; this.ms = ms;
-    } else { this.ms = 0; }
+    } else { this.ms = 0; if (base) this.base0.set(base); }
+    if (base) this.base1.set(base);
     to.resource.data.set(data);
     to.update();
     this.has = true;
@@ -196,22 +225,30 @@ export class EdgeTextures {
 export class GlowMesh {
   /** edges: EdgeTextures (null: the background colour only, a flat mode); over: a frame round the map, far out (B, C);
    *  beyond: layer C (opaque, under everything) */
-  constructor(edges, { over = false, beyond = false } = {}) {
+  constructor(edges, { over = false, beyond = false, light = false } = {}) {
     over ||= beyond;
     const P = PIXI;
     this.over = over;
     this.uniforms = {
       uEdge0: edges?.from ?? P.Texture.WHITE, uEdge1: edges?.to ?? P.Texture.WHITE, uMix: 1,
       uRect: new Float32Array(4), uReach: 1, uRho: 0, uStrength: edges ? 0.7 : 0, uAmount: 0, uFalloff: 1, uDither: 1,
-      uAlpha: 1, uBase: new Float32Array(3), uAmbient: new Float32Array([1, 1, 1])
+      uAlpha: 1, uBase: new Float32Array(3), uAmbient: new Float32Array([1, 1, 1]),
+      uSeen: 0, uBase0: edges?.base0 ?? new Float32Array(3), uBase1: edges?.base1 ?? new Float32Array(3),
+      uOut: light ? 1 : 0, uIllum: new Float32Array([1, 1, 1]), uForce: 0
     };
     this.edges = edges;
     this.shader = P.Shader.from(VERT, FRAG, this.uniforms);
     this.geometry = new P.Geometry().addAttribute("aVertexPosition", new Float32Array(8), 2).addIndex(new Uint16Array(6));
     this.mesh = new P.Mesh(this.geometry, this.shader);
-    this.mesh.name = beyond ? "moinens-map-edge-glow-beyond" : over ? "moinens-map-edge-glow-over" : "moinens-map-edge-glow";
+    this.mesh.name = beyond ? "moinens-map-edge-glow-beyond" : over ? "moinens-map-edge-glow-over" : light ? "moinens-map-edge-glow-light" : "moinens-map-edge-glow";
     this.mesh.eventMode = "none";
-    if (beyond) this.mesh.state.blend = false;
+    this.light = light;
+    if (light) {
+      // a light of the illumination layer: MAX_COLOR like Foundry's own (the brightest wins)
+      this.mesh.state.blend = true;
+      this.mesh.blendMode = P.BLEND_MODES.MAX_COLOR ?? P.BLEND_MODES.NORMAL;
+      this.uniforms.uDither = 0;
+    } else if (beyond) this.mesh.state.blend = false;
     else if (over) {
       this.mesh.state.blend = true;
       this.mesh.blendMode = P.BLEND_MODES.NORMAL;
@@ -227,14 +264,17 @@ export class GlowMesh {
     this.rects = [];
   }
 
-  /** the map rect and the reach (scene px); layer A: a ring reach wide; layer B: everything outside the map, far out */
-  setRect(map, reach) {
+  /**
+   * the map rect and the reach (scene px); layers B, C: everything outside the map, far out; layers A, L: everything outside the
+   * map within `bounds` (the canvas rectangle: the whole padding, so the glow has no outer seam), or a ring reach wide without
+   */
+  setRect(map, reach, bounds = null) {
     const u = this.uniforms;
     u.uRect[0] = map.x; u.uRect[1] = map.y; u.uRect[2] = map.x + map.width; u.uRect[3] = map.y + map.height;
     u.uReach = Math.max(1, reach);
     u.uRho = Math.max(0, Math.min(reach * 0.5, map.width / 2, map.height / 2));
-    const far = this.over ? frameReach(map) : u.uReach;
-    this.rects = ringRects(map, far);
+    const far = this.over || bounds ? frameReach(map) : u.uReach;
+    this.rects = ringRects(map, far, this.over ? null : bounds);
     const { pos, idx } = ringGeometry(this.rects);
     const g = this.geometry;
     g.getBuffer("aVertexPosition").update(pos);
@@ -242,13 +282,23 @@ export class GlowMesh {
     this.mesh.visible = this.rects.length > 0;
   }
 
-  /** look: {base "#rrggbb", strength, falloff index, dither bool, ambient [r, g, b] 0..1} */
-  setLook({ base, strength, falloff, dither, ambient }) {
+  /**
+   * look: {base "#rrggbb", strength, falloff index, dither bool, ambient [r, g, b] 0..1, seen bool (the seen source), illum
+   * [r, g, b] (layer A of the seen source: the padding's illumination), force bool (L: raise to white)}
+   */
+  setLook({ base, strength, falloff, dither, ambient, seen, illum, force }) {
     const u = this.uniforms;
+    if (seen !== undefined) {
+      u.uSeen = seen ? 1 : 0;
+      // layer A divides by the illumination only with the seen source (its colours are lit already)
+      if (!this.over && !this.light) u.uOut = seen ? 2 : 0;
+    }
+    if (illum) { u.uIllum[0] = illum[0]; u.uIllum[1] = illum[1]; u.uIllum[2] = illum[2]; }
+    if (force !== undefined) u.uForce = force ? 1 : 0;
     if (base) rgbInto(u.uBase, base);
     if (strength !== undefined) u.uStrength = this.edges ? strength : 0;
     if (falloff !== undefined) u.uFalloff = falloff;
-    if (dither !== undefined) u.uDither = dither ? 1 : 0;
+    if (dither !== undefined) u.uDither = dither && !this.light ? 1 : 0;
     if (ambient) { u.uAmbient[0] = ambient[0]; u.uAmbient[1] = ambient[1]; u.uAmbient[2] = ambient[2]; }
   }
 

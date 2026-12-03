@@ -1,6 +1,6 @@
 // node dev/test-core.mjs — modes, presets, cleaning, the world -> scene -> client merge, the flat colours, falloff curves
 import assert from "node:assert/strict";
-import { MODES, PRESET_VALUES, GLOW_RANGES, LIVE, EVENT_GAP_MS, resolve, cleanFlag, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex, layerFor, outside, nextRead, smoothShare } from "../scripts/core.mjs";
+import { MODES, SOURCES, FADE_END_FROM, PRESET_VALUES, GLOW_RANGES, LIVE, EVENT_GAP_MS, resolve, cleanFlag, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex, layerFor, outside, nextRead, smoothShare } from "../scripts/core.mjs";
 import { toOklab, toOklch, hex, fromOklab } from "../scripts/shared/color/index.mjs";
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
@@ -92,6 +92,26 @@ t("falloff: 1 at the edge, 0 at the reach, monotone; the shader's indices; ease"
   assert.ok(falloff(0.3, "exp") < falloff(0.3, "linear"), "exp drops fastest early");
   assert.equal(falloffIndex("linear"), 0); assert.equal(falloffIndex("smooth"), 1); assert.equal(falloffIndex("exp"), 2);
   assert.equal(ease(0), 0); assert.equal(ease(1), 1); assert.equal(ease(0.5), 0.5);
+});
+
+t("falloff ends flat (no line round the glow): every curve's slope near the reach is ~0", () => {
+  for (const k of ["linear", "smooth", "exp"]) {
+    const h = 1e-3, slope = (falloff(1, k) - falloff(1 - h, k)) / h;
+    assert.ok(Math.abs(slope) < 0.02, `${k} ends with slope ${slope}`);
+  }
+  // before the bend linear and exp are their plain curves
+  assert.ok(Math.abs(falloff(0.3, "linear") - 0.7) < 1e-12);
+  assert.ok(Math.abs(falloff(FADE_END_FROM, "exp") - (Math.exp(-3 * FADE_END_FROM) - Math.exp(-3)) / (1 - Math.exp(-3))) < 1e-12);
+});
+
+t("source: the glow takes what is seen by default; the map picture on request; flat modes and low quality always the map", () => {
+  assert.deepEqual(SOURCES, ["seen", "map"]);
+  assert.equal(resolve({}).source, "seen");
+  assert.equal(resolve({ world: { source: "map" } }).source, "map");
+  assert.equal(resolve({ world: { source: "bogus" } }).source, "seen");
+  assert.equal(resolve({ world: { mode: "average" } }).source, "map");
+  assert.equal(resolve({ client: { quality: "low" } }).source, "map", "low quality: the flat average, no glow");
+  assert.equal(resolve({ client: { enabled: false } }).source, "map");
 });
 
 t("live: events by default; continuous only for the glow on a high-quality client; off with the mode; Hz and smoothing clamped", () => {

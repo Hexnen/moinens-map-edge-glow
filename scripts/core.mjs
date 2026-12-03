@@ -12,6 +12,12 @@ export const PRESETS = Object.freeze(["natural", "vivid", "subtle", "custom"]);
 export const FALLOFFS = Object.freeze(["linear", "smooth", "exp"]);
 export const SIDES = Object.freeze(["continuous", "separate"]);
 export const QUALITIES = Object.freeze(["high", "low"]);
+/**
+ * Where the glow takes its colours: seen = the map's edge as it is shown on this client (lighting, darkness, tiles, tokens,
+ * drawings, weather, the fog: a copy of the board's picture, seen.mjs); map = the map picture with its tiles and damage, unlit
+ * (the scene's darkness multiplied in).
+ */
+export const SOURCES = Object.freeze(["seen", "map"]);
 
 /**
  * The glow's options: [min, max, step, default]. depth = share of the map's shorter side sampled inward; reach = how far the
@@ -115,10 +121,12 @@ export function resolve({ world = {}, flag = null, client = {} } = {}) {
   // live: the world's choice; continuous only feeds the glow (a flat colour flickering with a video is no background), and a
   // low-quality client never reads continuously
   let live = pick(world.live, LIVE, "events");
+  // the seen source feeds the glow only, on a client that draws it (a flat colour stays the map's own)
+  const source = mode === "glow" ? pick(world.source, SOURCES, "seen") : "map";
   if (mode === "off") live = "off";
   else if (live === "continuous" && (mode !== "glow" || client.quality === "low")) live = "events";
   return {
-    mode, preset, fellBack, live,
+    mode, preset, fellBack, live, source,
     glow: glowOf(preset, world.glow),
     tone: cleanTone(world.tone),
     color: f.color,
@@ -200,15 +208,23 @@ export function flatHexFor(mode, colors, fixed = "") {
 /** OKLab of a "#rrggbb" */
 export const labOfHex = (h) => toOklab(parseHex(h));
 
+/** where the linear and exp curves start to bend flat: from FADE_END_FROM of the reach they end with no slope */
+export const FADE_END_FROM = 0.6;
+const smooth01 = (x) => x * x * (3 - 2 * x);
+
 /**
  * The glow's falloff (1 at the map's edge, 0 at the reach): the same curves as the shader. t = distance / reach.
- * linear 1 - t, smooth 1 - smoothstep(t), exp (e^-3t - e^-3) / (1 - e^-3).
+ * linear 1 - t, smooth 1 - smoothstep(t), exp (e^-3t - e^-3) / (1 - e^-3). linear and exp end with a slope (a kink at the reach
+ * that the eye sees as a line round the glow, the owner 2026-12-03): they are bent flat over the last 40 % of the reach
+ * (times 1 - smoothstep(FADE_END_FROM, 1, t)); smooth already ends flat.
  */
 export function falloff(t, kind = "smooth") {
   const x = Math.min(1, Math.max(0, t));
-  if (kind === "linear") return 1 - x;
-  if (kind === "exp") { const e3 = Math.exp(-3); return (Math.exp(-3 * x) - e3) / (1 - e3); }
-  return 1 - x * x * (3 - 2 * x);
+  if (kind !== "linear" && kind !== "exp") return 1 - smooth01(x);
+  const end = 1 - smooth01(Math.min(1, Math.max(0, (x - FADE_END_FROM) / (1 - FADE_END_FROM))));
+  if (kind === "linear") return (1 - x) * end;
+  const e3 = Math.exp(-3);
+  return ((Math.exp(-3 * x) - e3) / (1 - e3)) * end;
 }
 
 /** The FALLOFFS index the shader takes (uniform) */

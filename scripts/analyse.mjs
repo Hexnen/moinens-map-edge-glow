@@ -5,6 +5,12 @@
 //   bakeEdge(edges, W, H, opts)       -> Uint8Array RGBA N x 3: the glow's edge texture (the perimeter clockwise from the
 //                                        top-left corner, rows = blur levels near / middle / far), toned for a background
 //   perimeterAt(s, W, H)              -> {side, f}: where a perimeter position lies (the bake's and the shader's map)
+//   The seen source (seen.mjs: a small copy of the board's picture as shown):
+//   pictureRect(rect, view, pw, ph)   -> {x0, y0, x1, y1}: the map rect on that copy, whole pixels inside the map only
+//   seenEdges(pix, view, rect, depth) -> edgesOf() of the copy (NaN where the edge is off screen)
+//   bandPoint(side, i, rect, depth)   -> the scene point in the middle of a segment's band (the vision test of a player)
+//   mergeSeen(seen, fallback, hold, now, holdMs) -> edges: seen where seen, else what was seen last (fading into the fallback)
+//   scaleEdges(edges, k), meanEdges(edges)
 import { suggest, mean, borderTrim, edgeStrips, toOklab, fromOklab, tone, srgbToLinear, linearToSrgb } from "./shared/color/index.mjs";
 
 /** texels round the perimeter, blur levels (rows), segments a side read from the map */
@@ -152,6 +158,99 @@ export function bakeEdge(edges, W, H, { blur = 0.6, sides = "continuous", satura
       for (let k = 0; k < 3; k++) out[o + k] = Math.max(0, Math.min(255, Math.round(t[k])));
       out[o + 3] = 255;
     }
+  }
+  return out;
+}
+
+/* -------------------------------------------- */
+/*  The seen source                             */
+/* -------------------------------------------- */
+
+const SIDES4 = ["top", "right", "bottom", "left"];
+
+/**
+ * The map rect (scene px {x, y, width, height}) on the small copy of the screen (pw x ph). view {a, d, tx, ty, res, W, H}: the
+ * stage's transform at the copy (scene -> CSS px, no rotation), the renderer's resolution and the copied size in device px.
+ * Whole pixels only, inside the map (a pixel half over the edge would carry our own glow back into it); may reach past the
+ * picture (an edge off screen). -> {x0, y0, x1, y1} (x1, y1 exclusive), null when no pixel is inside.
+ */
+export function pictureRect(rect, view, pw, ph) {
+  const kx = (view.res * pw) / view.W, ky = (view.res * ph) / view.H;
+  const X = (x) => (view.a * x + view.tx) * kx, Y = (y) => (view.d * y + view.ty) * ky;
+  const ax = X(rect.x), bx = X(rect.x + rect.width), ay = Y(rect.y), by = Y(rect.y + rect.height);
+  const r = { x0: Math.ceil(Math.min(ax, bx)), x1: Math.floor(Math.max(ax, bx)), y0: Math.ceil(Math.min(ay, by)), y1: Math.floor(Math.max(ay, by)) };
+  if (r.x1 <= r.x0 || r.y1 <= r.y0 || r.x1 <= 0 || r.y1 <= 0 || r.x0 >= pw || r.y0 >= ph) return null;
+  return r;
+}
+
+/** The edge bands of the copy of the screen: edgesOf() with the map's rect on it (NaN = off screen); null when the map is not on it. */
+export function seenEdges(pix, view, rect, depth) {
+  const r = pictureRect(rect, view, pix.w, pix.h);
+  return r ? edgesOf(pix, r, depth) : null;
+}
+
+/** The scene point in the middle of segment i's band on a side (SEGMENTS a side, depth a share of the shorter side) */
+export function bandPoint(side, i, rect, depth, n = SEGMENTS) {
+  const dd = (depth * Math.min(rect.width, rect.height)) / 2, f = (i + 0.5) / n;
+  if (side === "top") return { x: rect.x + f * rect.width, y: rect.y + dd };
+  if (side === "bottom") return { x: rect.x + f * rect.width, y: rect.y + rect.height - dd };
+  if (side === "left") return { x: rect.x + dd, y: rect.y + f * rect.height };
+  return { x: rect.x + rect.width - dd, y: rect.y + f * rect.height };
+}
+
+/** edges times k ([r, g, b] linear) -> new edges */
+export function scaleEdges(edges, k) {
+  const out = {};
+  for (const side of SIDES4) {
+    const a = edges[side], o = new Float32Array(a.length);
+    for (let i = 0; i < a.length; i++) o[i] = a[i] * k[i % 3];
+    out[side] = o;
+  }
+  return out;
+}
+
+/** the mean (linear light) of every filled segment of the edges: [r, g, b], null when none is filled */
+export function meanEdges(edges) {
+  const s = [0, 0, 0];
+  let c = 0;
+  for (const side of SIDES4) {
+    const a = edges[side];
+    for (let i = 0; i < a.length; i += 3) if (!Number.isNaN(a[i])) { s[0] += a[i]; s[1] += a[i + 1]; s[2] += a[i + 2]; c++; }
+  }
+  return c ? s.map((v) => v / c) : null;
+}
+
+/** a hold for mergeSeen: per side the last seen colours and when (-Infinity: never) */
+export function newHold(n = SEGMENTS) {
+  const h = {};
+  for (const side of SIDES4) h[side] = { val: new Float32Array(n * 3), at: new Float64Array(n).fill(-Infinity) };
+  return h;
+}
+
+/**
+ * The edge colours of the seen source: a segment seen now takes the seen colour (and is held); one not seen now (off screen,
+ * or hidden from this player) takes what was seen there last, fading into the fallback (the map picture times the scene's
+ * ambient) with a time constant of holdMs, and the fallback alone when it was never seen. Linear light, NaN-free where the
+ * fallback is. seen may be null (nothing on screen). -> edges like edgesOf()
+ */
+export function mergeSeen(seen, fallback, hold, now, holdMs) {
+  const out = {};
+  for (const side of SIDES4) {
+    const f = fallback[side], s = seen?.[side], h = hold[side], o = new Float32Array(f.length);
+    for (let i = 0; i < h.at.length; i++) {
+      const k = i * 3;
+      if (s && !Number.isNaN(s[k])) {
+        o[k] = h.val[k] = s[k]; o[k + 1] = h.val[k + 1] = s[k + 1]; o[k + 2] = h.val[k + 2] = s[k + 2];
+        h.at[i] = now;
+        continue;
+      }
+      const w = h.at[i] === -Infinity ? 0 : Math.exp(-Math.max(0, now - h.at[i]) / Math.max(1, holdMs));
+      for (let c = 0; c < 3; c++) {
+        const fb = f[k + c];
+        o[k + c] = w <= 0 ? fb : Number.isNaN(fb) ? h.val[k + c] : fb + (h.val[k + c] - fb) * w;
+      }
+    }
+    out[side] = o;
   }
   return out;
 }

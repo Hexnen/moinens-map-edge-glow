@@ -1,19 +1,19 @@
 {
  "note": "moinen-color: byte-identical copy of dev-shared/moinen-color/src (canonical). Never edit here; run dev-shared/moinen-color/sync.mjs.",
  "source": "dev-shared/moinen-color/src",
- "version": "1.2.0",
- "stamp": "c4b2c3f0520fc5a9",
- "commit": "7facc268815c8afb8460fffd22c4493b7be9af2f",
+ "version": "1.3.0",
+ "stamp": "50028e2a470c9057",
+ "commit": "566bc659e2d4ab237118c853e79724727deccec7",
  "dirty": false,
  "algo": "sha256",
  "files": {
   "index.mjs": "9283e42a1d7bff740be41da05b924516ca834d630ce60d1b2a4b5018210d5824",
   "palette.mjs": "39e82eddf2eec3dc88fd34f72fcb3d04e319ab1f95f320f36ba3e0e506d77673",
-  "pixels-gpu.mjs": "f3506c21b28d302b7b72227b91095714f02a14aaa028fb8d04cbbf30d423a690",
+  "pixels-gpu.mjs": "538d8dcaa869eef855db688379910c4050aad2cd04e9c24e2439530fc228626b",
   "space.mjs": "8266c3c3c85a17bc7f7036824732762d495a84c99bab657ec9acceaddb91adf0",
-  "stamp.mjs": "c9fb0ed23eed316d7b2c62d13d635e76c320e0877c93775b42d26bea4469f4d8",
+  "stamp.mjs": "16efd216ed284110ead99e51d733c11e03698461f73d407dd8f8870fbebf485c",
   "stats.mjs": "aefd4098d233d9aaf95621be5076cbc0b5d67355dbd7c2826197dfcc5f49126f",
   "tone.mjs": "77e4db1891de04840fc493613b1c9b9ef0ecc3fbacb4ee4d420e67b70f1644fe",
-  "version.mjs": "8be9ae102005cb1b617c9b29ab7dca881bbe6ac884ca30dca3a04e4140696d44"
+  "version.mjs": "1a351b8977ae467a3cb66c11e558660ca2869f482f15f43c8257a153e7d05c87"
  }
 }

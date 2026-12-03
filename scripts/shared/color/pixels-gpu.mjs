@@ -6,8 +6,10 @@
 // Nothing runs at import: the PIXI globals are touched only inside the functions, so node and workers can import the index.
 //   readSize(w, h, maxSide)                 -> {w, h}: the read size (aspect kept, the longer side <= maxSide, never upscaled)
 //   readTaps(srcPx, dstPx)                  -> {n, step}: bilinear taps per axis and their spacing in source texels
-//   readTexture(texture, {maxSide, renderer, frame, cache}) -> {data, w, h} (Uint8Array RGBA, row 0 = top) or null
-//   readTextureAsync(texture, {maxSide, renderer, frame}) -> Promise of the same: the same reduction, then the read back
+//   readTexture(texture, {maxSide, renderer, frame, cache, opaque}) -> {data, w, h} (Uint8Array RGBA, row 0 = top) or null
+//                                           opaque: the texture's alpha is not a coverage (a copy of the screen): every pixel
+//                                           is read as opaque (alpha 255, the colour as stored)
+//   readTextureAsync(texture, {maxSide, renderer, frame, opaque}) -> Promise of the same: the same reduction, then the read back
 //                                           through a pixel buffer and a fence (WebGL2), picked up a frame or two later, so the
 //                                           page never waits for the GPU (a synchronous read back costs ~5 ms of round trip
 //                                           in Chrome); without WebGL2 fences it is readTexture (no cache)
@@ -50,6 +52,7 @@ uniform sampler2D uSampler;
 uniform vec4 uFrame;
 uniform vec2 uStep;
 uniform vec2 uN;
+uniform float uOpaque;
 void main() {
   vec2 c = uFrame.xy + vUv * (uFrame.zw - uFrame.xy);
   vec4 s = vec4(0.0);
@@ -62,7 +65,8 @@ void main() {
       n += 1.0;
     }
   }
-  gl_FragColor = s / max(n, 1.0);
+  s /= max(n, 1.0);
+  gl_FragColor = uOpaque > 0.5 ? vec4(s.rgb, 1.0) : s;
 }`;
 
 let reader = null;          // {mesh, shader} built on the first read, reused
@@ -72,7 +76,7 @@ function readerOf() {
   if (reader && !reader.mesh.destroyed) return reader;
   const P = globalThis.PIXI;
   const geometry = new P.Geometry().addAttribute("aVertexPosition", [0, 0, 1, 0, 1, 1, 0, 1], 2).addIndex([0, 1, 2, 0, 2, 3]);
-  const shader = P.Shader.from(VERT, FRAG, { uSampler: P.Texture.EMPTY, uFrame: new Float32Array(4), uStep: new Float32Array(2), uN: new Float32Array(2), uOut: new Float32Array(2) });
+  const shader = P.Shader.from(VERT, FRAG, { uSampler: P.Texture.EMPTY, uFrame: new Float32Array(4), uStep: new Float32Array(2), uN: new Float32Array(2), uOut: new Float32Array(2), uOpaque: 0 });
   const mesh = new P.Mesh(geometry, shader);
   mesh.state.blend = false;
   reader = { mesh, shader, geometry };
@@ -80,14 +84,14 @@ function readerOf() {
 }
 
 /** what a read is asked: {P, r (renderer), bt, f (frame), key} or null when there is nothing to read */
-function ask(texture, maxSide, renderer, frame) {
+function ask(texture, maxSide, renderer, frame, opaque = false) {
   const P = globalThis.PIXI;
   const r = renderer ?? globalThis.canvas?.app?.renderer;
   const bt = texture?.baseTexture;
   if (!P || !r || !bt || !bt.valid || texture === P.Texture.EMPTY) return null;
   const f = frame ?? texture.frame;
   if (!(f?.width > 0 && f?.height > 0)) return null;
-  return { P, r, bt, f, key: `${maxSide}|${f.x},${f.y},${f.width},${f.height}` };
+  return { P, r, bt, f, opaque: !!opaque, key: `${maxSide}|${f.x},${f.y},${f.width},${f.height}${opaque ? "|o" : ""}` };
 }
 
 /**
@@ -95,7 +99,7 @@ function ask(texture, maxSide, renderer, frame) {
  * the last one to take(rt, w, h) (its result is returned); every other target is freed; the last one too unless take returns
  * keep: true in {keep, value}.
  */
-function reduce({ P, r, bt, f }, texture, maxSide, take) {
+function reduce({ P, r, bt, f, opaque }, texture, maxSide, take) {
   const res = bt.resolution || 1;
   const { w, h } = readSize(f.width * res, f.height * res, maxSide);
   const { mesh, shader } = readerOf();
@@ -117,6 +121,7 @@ function reduce({ P, r, bt, f }, texture, maxSide, take) {
       u.uStep[0] = tx.step / (sb.width * sr); u.uStep[1] = ty.step / (sb.height * sr);
       u.uN[0] = tx.n; u.uN[1] = ty.n;
       u.uOut[0] = nw; u.uOut[1] = nh;
+      u.uOpaque = opaque ? 1 : 0;   // the first pass makes it opaque; the later ones average opaque texels
       const rt = P.RenderTexture.create({ width: nw, height: nh });
       temps.push(rt);
       r.render(mesh, { renderTexture: rt, clear: true });
@@ -138,11 +143,12 @@ function reduce({ P, r, bt, f }, texture, maxSide, take) {
 /**
  * A texture's pixels, box-filtered on the GPU to at most maxSide on the longer side. `frame` ({x, y, width, height} in the
  * texture's px) reads a part; default the texture's own frame. Cached per baseTexture (cache: false for a video frame).
+ * opaque: alpha ignored, every pixel read as opaque with its stored colour (a copy of the screen, whose alpha is not coverage).
  * renderer: default the board's (canvas.app.renderer). -> {data: Uint8Array RGBA unpremultiplied, w, h}, null when the
  * texture is not ready or no renderer is around.
  */
-export function readTexture(texture, { maxSide = READ.maxSide, renderer = null, frame = null, cache = true } = {}) {
-  const a = ask(texture, maxSide, renderer, frame);
+export function readTexture(texture, { maxSide = READ.maxSide, renderer = null, frame = null, cache = true, opaque = false } = {}) {
+  const a = ask(texture, maxSide, renderer, frame, opaque);
   if (!a) return null;
   const { r, bt, key } = a;
   const hit = cache ? CACHE.get(bt)?.get(key) : null;
@@ -181,12 +187,12 @@ const later = (fn) => setTimeout(fn, 8);
  * change: a video, the map with its tiles). The texture may change or go meanwhile: the pixels are those of the moment of the
  * call. -> Promise<{data, w, h} | null> (null: nothing to read, the context lost). Without WebGL2 fences: readTexture.
  */
-export function readTextureAsync(texture, { maxSide = READ.maxSide, renderer = null, frame = null } = {}) {
-  const a = ask(texture, maxSide, renderer, frame);
+export function readTextureAsync(texture, { maxSide = READ.maxSide, renderer = null, frame = null, opaque = false } = {}) {
+  const a = ask(texture, maxSide, renderer, frame, opaque);
   if (!a) return Promise.resolve(null);
   const gl = a.r.gl;
   if (!gl || typeof gl.fenceSync !== "function" || typeof gl.getBufferSubData !== "function" || gl.PIXEL_PACK_BUFFER === undefined) {
-    return Promise.resolve(readTexture(texture, { maxSide, renderer: a.r, frame, cache: false }));
+    return Promise.resolve(readTexture(texture, { maxSide, renderer: a.r, frame, cache: false, opaque }));
   }
   let job = null;
   try {

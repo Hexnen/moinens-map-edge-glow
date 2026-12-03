@@ -1,7 +1,7 @@
 // node dev/test-analyse.mjs — analysis of a map read (border trim, palette, mean), edge bands, the edge bake (perimeter,
 // blur, tone, separate sides) and the shader's perimeter walk (its JS twin): continuous, agrees with the bake's
 import assert from "node:assert/strict";
-import { analyse, edgesOf, bakeEdge, perimeterAt, crop, blurLoop, blurRadii, EDGE_N, EDGE_ROWS } from "../scripts/analyse.mjs";
+import { analyse, edgesOf, bakeEdge, perimeterAt, crop, blurLoop, blurRadii, EDGE_N, EDGE_ROWS, SEGMENTS, pictureRect, seenEdges, bandPoint, mergeSeen, scaleEdges, meanEdges, newHold } from "../scripts/analyse.mjs";
 import { perimeterPos, ringRects, ringGeometry, frameReach } from "../scripts/glow-mesh.mjs";
 import { toOklab, toOklch } from "../scripts/shared/color/index.mjs";
 let n = 0;
@@ -132,6 +132,61 @@ t("ring: four bands clipped to the scene's rect; geometry 4 vertices / 6 indices
   assert.deepEqual(free[2], [0, 100, 100, 700]);
   assert.ok(frameReach(map) >= 20 * 800, "layer B's frame reaches far past any view");
   const g = ringGeometry(r); assert.equal(g.pos.length, 32); assert.equal(g.idx.length, 24);
+});
+
+// the seen source: a copy of the screen 200 x 100 (device 400 x 200 at res 1, the stage: scene x 0.5, moved by 20, 10)
+const VIEW = { a: 0.5, d: 0.5, tx: 20, ty: 10, res: 1, W: 400, H: 200 };
+t("pictureRect: the map on the copy, whole pixels inside the map only; null when off it", () => {
+  // scene map 100..500 x 100..300 -> screen 70..270 x 60..160 -> copy (x 0.5) 35..135 x 30..80
+  assert.deepEqual(pictureRect({ x: 100, y: 100, width: 400, height: 200 }, VIEW, 200, 100), { x0: 35, y0: 30, x1: 135, y1: 80 });
+  // a fractional edge: the half pixel is left out
+  assert.deepEqual(pictureRect({ x: 101, y: 100, width: 399, height: 200 }, VIEW, 200, 100), { x0: 36, y0: 30, x1: 135, y1: 80 });
+  // partly off the copy: kept (the edges off screen give no pixels), wholly off: null
+  assert.deepEqual(pictureRect({ x: 100, y: -1000, width: 400, height: 1300 }, VIEW, 200, 100), { x0: 35, y0: -245, x1: 135, y1: 80 });
+  assert.equal(pictureRect({ x: 2000, y: 100, width: 400, height: 200 }, VIEW, 200, 100), null);
+  // DPR 2: the device copy is twice the CSS size
+  assert.deepEqual(pictureRect({ x: 100, y: 100, width: 400, height: 200 }, { ...VIEW, res: 2, W: 800, H: 400 }, 200, 100), { x0: 35, y0: 30, x1: 135, y1: 80 });
+});
+
+t("seenEdges: the bands come from the map's pixels on the copy (never the glow round it); off-screen sides are NaN", () => {
+  // the copy: grey glow everywhere, the map red on top, blue below
+  const copy = pic(200, 100, (x, y) => (x >= 35 && x < 135 && y >= 30 && y < 80 ? (y < 55 ? [220, 30, 20, 255] : [20, 40, 220, 255]) : [128, 128, 128, 255]));
+  const e = seenEdges(copy, VIEW, { x: 100, y: 100, width: 400, height: 200 }, 0.06);
+  const lin = (v) => ((v / 255 + 0.055) / 1.055) ** 2.4;
+  assert.ok(Math.abs(e.top[0] - lin(220)) < 1e-3 && Math.abs(e.top[2] - lin(20)) < 1e-3, "top: red, no grey");
+  assert.ok(Math.abs(e.bottom[2] - lin(220)) < 1e-3, "bottom: blue");
+  // the map reaching far above the copy: its top band is off screen
+  const tall = seenEdges(copy, VIEW, { x: 100, y: -1000, width: 400, height: 1300 }, 0.02);
+  assert.ok(tall.top.every((v) => Number.isNaN(v)), "top off screen");
+  assert.ok(!Number.isNaN(tall.bottom[0]));
+  assert.equal(seenEdges(copy, VIEW, { x: 2000, y: 100, width: 400, height: 200 }, 0.06), null);
+});
+
+t("bandPoint: the middle of a segment's band, inside the map", () => {
+  const r = { x: 0, y: 0, width: 1280, height: 640 };
+  assert.deepEqual(bandPoint("top", 0, r, 0.1), { x: 5, y: 32 });
+  assert.deepEqual(bandPoint("right", SEGMENTS - 1, r, 0.1), { x: 1248, y: 637.5 });
+  assert.deepEqual(bandPoint("bottom", 1, r, 0.1), { x: 15, y: 608 });
+});
+
+t("mergeSeen: seen where seen (and held); unseen: the held colour fading into the fallback; never seen: the fallback", () => {
+  const N = 4, mk = (v) => ({ top: new Float32Array(N * 3).fill(v), right: new Float32Array(N * 3).fill(v), bottom: new Float32Array(N * 3).fill(v), left: new Float32Array(N * 3).fill(v) });
+  const fallback = mk(0.1), hold = newHold(N);
+  const seen = mk(0.8); for (let k = 3; k < N * 3; k++) seen.top[k] = NaN;   // only top segment 0 seen
+  const a = mergeSeen(seen, fallback, hold, 1000, 4000);
+  assert.equal(a.top[0], seen.top[0]); assert.ok(Math.abs(a.top[3] - 0.1) < 1e-7, "never seen: fallback");
+  assert.ok(Math.abs(a.right[0] - 0.8) < 1e-7);
+  // later nothing is seen: the held colour fades with exp(-t / holdMs)
+  const b = mergeSeen(null, fallback, hold, 5000, 4000);
+  const want = 0.1 + (0.8 - 0.1) * Math.exp(-1);
+  assert.ok(Math.abs(b.top[0] - want) < 1e-6, `${b.top[0]} vs ${want}`);
+  assert.ok(Math.abs(b.top[3] - 0.1) < 1e-7);
+  const c = mergeSeen(null, fallback, hold, 1e9, 4000);
+  assert.ok(Math.abs(c.left[0] - 0.1) < 1e-6, "long gone: the fallback");
+  // scale / mean
+  const s = scaleEdges(fallback, [1, 0.5, 0]); assert.ok(Math.abs(s.top[1] - 0.05) < 1e-7 && s.top[2] === 0);
+  assert.deepEqual(meanEdges(fallback).map((v) => +v.toFixed(6)), [0.1, 0.1, 0.1]);
+  assert.equal(meanEdges({ top: new Float32Array(3).fill(NaN), right: new Float32Array(0), bottom: new Float32Array(0), left: new Float32Array(0) }), null);
 });
 
 console.log(`test-analyse: ${n} passed`);
