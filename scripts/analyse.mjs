@@ -23,12 +23,13 @@ export function crop(data, w, h, rect) {
 /**
  * The flat-mode analysis: border bars trimmed (black / white / clear rows and columns, at most 15 % a side), then the telling
  * colours (linear-light bins, near-black and near-white demoted) and the mean light of what is left. -> {w, h, trim,
- * palette: [{lab, hex, share}], mean: {lab, hex} | null}
+ * palette: [{lab, hex, share}], mean: {lab, hex} | null}. {palette: false}: the palette left empty (the mean costs far less).
  */
-export function analyse({ data, w, h }) {
+export function analyse({ data, w, h }, { palette: withPalette = true } = {}) {
   const trim = borderTrim(data, w, h);
   const c = crop(data, w, h, trim);
-  const palette = suggest(c.data, c.w, c.h, { count: 3, average: "linear", extremes: "demote" }).map((p) => ({ lab: p.lab, hex: p.hex, share: p.share }));
+  // (palette false: the mean only, for continuous live reads of the glow, whose background is the average colour)
+  const palette = withPalette ? suggest(c.data, c.w, c.h, { count: 3, average: "linear", extremes: "demote" }).map((p) => ({ lab: p.lab, hex: p.hex, share: p.share })) : [];
   const m = mean(c.data, c.w, c.h, { space: "linear" });
   return { w, h, trim, palette, mean: m ? { lab: m.lab, hex: m.hex } : null };
 }

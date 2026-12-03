@@ -4,7 +4,10 @@
 //   G.scenes()                          scenes with a map picture: [{id, name, src, w, h, padding}]
 //   await G.show(id)                    view a scene, wait for the canvas
 //   await G.mode(mode, preset?)         world mode / preset (GM; the test world only)
-//   await G.mesh({n})                   GPU ms of the glow mesh's own draw (timer query round it, batch flushed), median / p95
+//   await G.mesh({n, which})            GPU ms of a glow mesh's own draw (which "A" ring / "B" over the fog; timer query round it,
+//                                       batch flushed), median / p95
+//   G.layer()                           this client's layer, B's alpha, A drawn?, the rendered group's children in order
+//   await G.liveCost({n, kind})         n live reads (CPU ms each: draw, read back, analyse, bake) + long tasks meanwhile
 //   await G.frame({n})                  whole frame GPU / CPU ms (moinen-maps dev/weather-cost.mjs frame())
 //   await G.costTable({zooms, dprs})    rows: mode x zoom x DPR -> mesh ms, frame ms
 //   await G.leak({n})                   n scene switches + setting changes: PIXI texture caches and GL objects before / after
@@ -40,8 +43,8 @@ export async function mode(m, preset = null) {
 }
 
 /** GPU time of the glow mesh's draw (its _render wrapped in a timer query, the batch flushed round it) over n stepped frames */
-export async function mesh({ n = 120 } = {}) {
-  const m = API().debug().mesh?.mesh;
+export async function mesh({ n = 120, which = "A" } = {}) {
+  const dbg = API().debug(), m = (which === "B" ? dbg.over : dbg.mesh)?.mesh;
   if (!m) return null;
   const R = canvas.app.renderer, gl = R.gl, ext = gl.getExtension("EXT_disjoint_timer_query_webgl2");
   if (!ext) return { error: "no EXT_disjoint_timer_query_webgl2" };
@@ -59,6 +62,30 @@ export async function mesh({ n = 120 } = {}) {
   const ms = [];
   for (const x of qs) { if (gl.getQueryParameter(x, gl.QUERY_RESULT_AVAILABLE)) ms.push(gl.getQueryParameter(x, gl.QUERY_RESULT) / 1e6); gl.deleteQuery(x); }
   return { draws: ms.length, med: r3(q(ms, 0.5)), p95: r3(q(ms, 0.95)), max: r3(Math.max(0, ...ms)) };
+}
+
+export function layer() {
+  const d = API().debug(), host = canvas.visibility?.parent;
+  return {
+    layer: d.layer, overAlpha: d.over?.alpha ?? null, aRenderable: d.mesh?.mesh?.renderable ?? null, live: d.live.entry, ticking: d.ticking,
+    rendered: host?.children.map((c) => `${c.name || c.constructor.name}${c.zIndex ? `(z${c.zIndex})` : ""}`) ?? [],
+    stats: { ...d.stats, analyseMs: undefined, bakeMs: undefined, liveMs: d.stats.liveMs.slice(-10) }
+  };
+}
+
+/** n live reads in a row (each its own frame apart): CPU ms of each (draw small, read back, analyse, bake, refresh) */
+export async function liveCost({ n = 20 } = {}) {
+  const st = API().debug().stats, before = st.liveReads;
+  longTasks();
+  const ms = [];
+  for (let i = 0; i < n; i++) {
+    const t0 = performance.now();
+    API().liveRead("force");
+    ms.push(performance.now() - t0);
+    await wait(200);
+  }
+  const lt = longTasks(true);
+  return { reads: st.liveReads - before, med: r3(q(ms, 0.5)), p95: r3(q(ms, 0.95)), max: r3(Math.max(0, ...ms)), longTasks: lt };
 }
 
 export async function frame(o = {}) {
@@ -103,6 +130,8 @@ export function glCounts() {
     geometries: Object.keys(R.geometry.managedGeometries ?? {}).length,
     buffers: Object.keys(R.buffer?.managedBuffers ?? {}).length,
     meshInPrimary: canvas.primary.children.filter((c) => c.name === ID).length,
+    overInRendered: (canvas.visibility?.parent?.children ?? []).filter((c) => c.name === `${ID}-over`).length,
+    tickers: canvas.app.ticker.count,
     stats: { ...API().debug().stats, analyseMs: undefined, bakeMs: undefined }
   };
 }

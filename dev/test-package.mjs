@@ -33,9 +33,9 @@ const code = files.filter((f) => /\.(mjs|hbs)$/.test(f)).map((f) => fs.readFileS
 const used = new Set();
 for (const mm of code.matchAll(/MMEG\.[A-Za-z]+\.[A-Za-z]+(?:\.[A-Za-z]+)?/g)) used.add(mm[0]);
 // keys built at runtime from lists: MMEG.Mode.<mode> etc.
-const missing = [...used].filter((k) => !(k in en) && !/^MMEG\.(Mode|Preset|Falloff|Sides|Quality|Glow|Tone)\.$/.test(k));
+const missing = [...used].filter((k) => !(k in en) && !/^MMEG\.(Mode|Preset|Falloff|Sides|Quality|Live|Glow|Tone)\.$/.test(k));
 assert.deepEqual(missing, [], "keys used in the code missing in en.json");
-for (const [prefix, list] of Object.entries({ Mode: ["off", "primary", "secondary", "average", "glow"], Preset: ["natural", "vivid", "subtle", "custom"], Falloff: ["linear", "smooth", "exp"], Sides: ["continuous", "separate"], Quality: ["high", "low"] }))
+for (const [prefix, list] of Object.entries({ Mode: ["off", "primary", "secondary", "average", "glow"], Preset: ["natural", "vivid", "subtle", "custom"], Falloff: ["linear", "smooth", "exp"], Sides: ["continuous", "separate"], Quality: ["high", "low"], Live: ["off", "events", "continuous"] }))
   for (const k of list) assert.ok(`MMEG.${prefix}.${k}` in en, `MMEG.${prefix}.${k}`);
 for (const k of ["depth", "reach", "blur", "strength", "saturation", "lMax", "lMin"]) { assert.ok(`MMEG.Glow.${k}` in en); assert.ok(`MMEG.Glow.${k}Hint` in en); }
 n++;

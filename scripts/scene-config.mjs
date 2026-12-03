@@ -1,6 +1,7 @@
 // The scene configuration's own "Edge glow" tab (GM only): the mode and the glow preset for this scene ("as the world" by
 // default), a fixed colour (empty = picked from the map; the flat colour, and the glow's background colour), and preview
-// swatches of the map's colours (main / second / average, click one to fix it) with a strip of the baked edge colours.
+// swatches of the map's colours (main / second / average, click one to fix it) with a strip of the baked edge colours, and an
+// eyedropper (the next click on the board picks the map's colour there, toned like the flat colours; Esc cancels).
 // A real ApplicationV2 tab (an entry in SceneConfig.TABS and a part in SceneConfig.PARTS whose template the render hook
 // fills); its inputs are named flags.<module>.<key>, so the window's own Save writes them. Every change is previewed at once
 // on this client; closing without Save puts the saved look back.
@@ -40,8 +41,37 @@ function drawStrip(cv, edge) {
   ctx.drawImage(tmp, 0, 0, cv.width, cv.height);
 }
 
-/** setPreview(scene, flag | null): the unsaved values on this client; colorsOf(scene): the map's colours (main.mjs) */
-export function registerSceneConfig({ setPreview, colorsOf }) {
+/**
+ * The eyedropper: the next left click on the board (captured before Foundry sees it) gives its scene point to pick(point);
+ * Esc, a right click or the window closing cancels. -> a function that cancels.
+ */
+function pickOnBoard(pick, done) {
+  const view = canvas?.app?.view;
+  if (!view) return () => {};
+  const cursor = view.style.cursor;
+  view.style.cursor = "crosshair";
+  const stop = () => {
+    view.style.cursor = cursor;
+    view.removeEventListener("pointerdown", onDown, true);
+    window.removeEventListener("keydown", onKey, true);
+  };
+  const onDown = (ev) => {
+    ev.preventDefault(); ev.stopImmediatePropagation();
+    stop();
+    if (ev.button !== 0) return done(null);
+    done(pick(canvas.canvasCoordinatesFromClient({ x: ev.clientX, y: ev.clientY })));
+  };
+  const onKey = (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopImmediatePropagation(); stop(); done(null); } };
+  view.addEventListener("pointerdown", onDown, true);
+  window.addEventListener("keydown", onKey, true);
+  return () => { stop(); };
+}
+
+/**
+ * setPreview(scene, flag | null): the unsaved values on this client; colorsOf(scene): the map's colours; pickAt(point): the
+ * map's toned colour at a scene point of the board (main.mjs)
+ */
+export function registerSceneConfig({ setPreview, colorsOf, pickAt }) {
   let tabbed = false;
   try { tabbed = addSceneTab(); } catch (e) { console.warn(`${MODULE_ID} | scene config tab`, e); }
   Hooks.on("closeSceneConfig", (app) => { try { setPreview(app.document, null); } catch (e) { console.warn(`${MODULE_ID} | preview`, e); } });
@@ -75,6 +105,7 @@ export function registerSceneConfig({ setPreview, colorsOf }) {
           <label>${L("Scene.Color")}</label>
           <div class="form-fields">
             <color-picker name="${n("color")}" value="${esc(f.color)}"></color-picker>
+            <button type="button" class="mmeg-pick" data-tooltip="${L("Scene.Pick")}"><i class="fa-solid fa-eye-dropper" inert></i></button>
             <button type="button" class="mmeg-clear" data-tooltip="${L("Scene.ClearHint")}"><i class="fa-solid fa-eraser" inert></i></button>
           </div>
           <p class="hint">${L("Scene.ColorHint")}</p>
@@ -105,6 +136,21 @@ export function registerSceneConfig({ setPreview, colorsOf }) {
       wrap.addEventListener("change", onEdit);
       const setColor = (h) => { picker.value = h; picker.dispatchEvent(new Event("change", { bubbles: true })); };
       wrap.querySelector(".mmeg-clear").addEventListener("click", (ev) => { ev.preventDefault(); setColor(""); });
+      let cancelPick = null;
+      const pickBtn = wrap.querySelector(".mmeg-pick");
+      pickBtn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        if (cancelPick) { cancelPick(); cancelPick = null; pickBtn.classList.remove("active"); return; }
+        if (scene.id !== canvas?.scene?.id || !canvas.ready) return ui.notifications?.warn(game.i18n.localize("MMEG.Scene.PickNotShown"));
+        ui.notifications?.info(game.i18n.localize("MMEG.Scene.PickHint"));
+        pickBtn.classList.add("active");
+        cancelPick = pickOnBoard(pickAt, (c) => {
+          cancelPick = null;
+          pickBtn.classList.remove("active");
+          if (c?.hex && wrap.isConnected) setColor(c.hex);
+        });
+      });
+      Hooks.once("closeSceneConfig", () => { cancelPick?.(); cancelPick = null; });
       setPreview(scene, null);
       // the map's colours (read on the GPU; a scene not on the board loads its map picture first)
       colorsOf(scene).then((c) => {

@@ -44,6 +44,16 @@ export const TONE_RANGES = Object.freeze({
 
 export const TRANSITION_RANGE = Object.freeze([0, 3000, 50, 600]);
 
+/**
+ * Live (plan §3.5): off = the map picture read once; events = read again (the map with its tiles and moinen-maps' damage) when
+ * tiles change, the damage changes or the level's picture changes, at most EVENT_GAP_MS apart; continuous = also every
+ * 1 / liveHz s (video maps, animated tiles). Changes fade over smoothMs.
+ */
+export const LIVE = Object.freeze(["off", "events", "continuous"]);
+export const LIVE_HZ_RANGE = Object.freeze([2, 10, 1, 6]);
+export const SMOOTH_RANGE = Object.freeze([0, 2000, 50, 400]);
+export const EVENT_GAP_MS = 500;
+
 const num = (v, [min, max, , def]) => {
   const n = typeof v === "string" && v.trim() === "" ? NaN : Number(v);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
@@ -102,17 +112,51 @@ export function resolve({ world = {}, flag = null, client = {} } = {}) {
   let fellBack = false;
   if (client.enabled === false) mode = "off";
   else if (mode === "glow" && client.quality === "low") { mode = "average"; fellBack = true; }
+  // live: the world's choice; continuous only feeds the glow (a flat colour flickering with a video is no background), and a
+  // low-quality client never reads continuously
+  let live = pick(world.live, LIVE, "events");
+  if (mode === "off") live = "off";
+  else if (live === "continuous" && (mode !== "glow" || client.quality === "low")) live = "events";
   return {
-    mode, preset, fellBack,
+    mode, preset, fellBack, live,
     glow: glowOf(preset, world.glow),
     tone: cleanTone(world.tone),
     color: f.color,
-    transitionMs: num(world.transitionMs, TRANSITION_RANGE)
+    transitionMs: num(world.transitionMs, TRANSITION_RANGE),
+    smoothMs: num(world.smoothMs, SMOOTH_RANGE),
+    liveHz: num(client.liveHz, LIVE_HZ_RANGE),
+    overFog: world.overFog !== false
   };
 }
 
-/** A flat colour that is the map's own, darkened for a background: OKLab -> toned OKLab */
-const toned = (lab, t) => tone(lab, { lMin: t.lMin, lMax: t.lMax, sat: t.sat });
+/**
+ * Which layer this client draws (plan §4.2): "A" under the fog (in the primary group, like Foundry's background) or "B" above it
+ * (players on scenes with token vision see the padding as unexplored fog, so the colour goes over the fog outside the map).
+ * B only for a player, on a token-vision scene, with overFog on and none of the player's own tokens standing outside the map
+ * (that token sees the padding: the fog is lifted round it and B would cover it and what it sees). The GM always gets A.
+ */
+export function layerFor({ isGM = false, tokenVision = false, overFog = true, ownOutside = false } = {}) {
+  return !isGM && tokenVision && overFog && !ownOutside ? "B" : "A";
+}
+
+/** Is point {x, y} outside rect {x, y, width, height} (on the edge counts as inside) */
+export const outside = (p, r) => p.x < r.x || p.y < r.y || p.x > r.x + r.width || p.y > r.y + r.height;
+
+/**
+ * Coalescing of live re-reads: when the next read may run, given the time now, the last read and the pending one (or null).
+ * A burst of events gives one read at most gap ms after the previous one; an event while one is pending changes nothing.
+ * -> {at, schedule: bool}
+ */
+export function nextRead(now, last, pending, gap = EVENT_GAP_MS) {
+  if (pending !== null && pending !== undefined) return { at: pending, schedule: false };
+  return { at: Math.max(now, (last ?? -Infinity) + gap), schedule: true };
+}
+
+/** Smoothing of live changes: the share of the new value shown t ms after it came (linear crossfade over ms; 0 = at once). */
+export const smoothShare = (t, ms) => (ms > 0 ? Math.min(1, Math.max(0, t / ms)) : 1);
+
+/** A flat colour that is the map's own, darkened for a background: OKLab -> toned OKLab (t: cleanTone) */
+export const toned = (lab, t) => tone(lab, { lMin: t.lMin, lMax: t.lMax, sat: t.sat });
 
 /**
  * dark map with no colour (plan §3.2): mean L under this and nothing with chroma over DARK_CHROMA -> a dark grey. (The plan

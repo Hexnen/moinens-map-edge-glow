@@ -1,6 +1,6 @@
 // node dev/test-core.mjs — modes, presets, cleaning, the world -> scene -> client merge, the flat colours, falloff curves
 import assert from "node:assert/strict";
-import { MODES, PRESET_VALUES, GLOW_RANGES, resolve, cleanFlag, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex } from "../scripts/core.mjs";
+import { MODES, PRESET_VALUES, GLOW_RANGES, LIVE, EVENT_GAP_MS, resolve, cleanFlag, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex, layerFor, outside, nextRead, smoothShare } from "../scripts/core.mjs";
 import { toOklab, toOklch, hex, fromOklab } from "../scripts/shared/color/index.mjs";
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
@@ -92,6 +92,51 @@ t("falloff: 1 at the edge, 0 at the reach, monotone; the shader's indices; ease"
   assert.ok(falloff(0.3, "exp") < falloff(0.3, "linear"), "exp drops fastest early");
   assert.equal(falloffIndex("linear"), 0); assert.equal(falloffIndex("smooth"), 1); assert.equal(falloffIndex("exp"), 2);
   assert.equal(ease(0), 0); assert.equal(ease(1), 1); assert.equal(ease(0.5), 0.5);
+});
+
+t("live: events by default; continuous only for the glow on a high-quality client; off with the mode; Hz and smoothing clamped", () => {
+  assert.deepEqual(LIVE, ["off", "events", "continuous"]);
+  const d = resolve({});
+  assert.equal(d.live, "events"); assert.equal(d.liveHz, 6); assert.equal(d.smoothMs, 400); assert.equal(d.overFog, true);
+  assert.equal(resolve({ world: { live: "continuous" } }).live, "continuous");
+  assert.equal(resolve({ world: { live: "continuous", mode: "average" } }).live, "events", "a flat colour never flickers with a video");
+  assert.equal(resolve({ world: { live: "continuous" }, client: { quality: "low" } }).live, "events");
+  assert.equal(resolve({ world: { live: "continuous" }, client: { enabled: false } }).live, "off");
+  assert.equal(resolve({ world: { live: "bogus" } }).live, "events");
+  assert.equal(resolve({ client: { liveHz: 50 } }).liveHz, 10);
+  assert.equal(resolve({ world: { smoothMs: -5 } }).smoothMs, 0);
+  assert.equal(resolve({ world: { overFog: false } }).overFog, false);
+});
+
+t("layer: B only for a player on a token-vision scene with overFog and no own token outside the map; the GM always A", () => {
+  const p = { isGM: false, tokenVision: true, overFog: true, ownOutside: false };
+  assert.equal(layerFor(p), "B");
+  assert.equal(layerFor({ ...p, isGM: true }), "A");
+  assert.equal(layerFor({ ...p, tokenVision: false }), "A", "no fog without token vision: the colour is visible under it");
+  assert.equal(layerFor({ ...p, overFog: false }), "A");
+  assert.equal(layerFor({ ...p, ownOutside: true }), "A", "the player's token in the padding sees it under the fog");
+  assert.equal(layerFor({}), "A");
+  const r = { x: 100, y: 100, width: 800, height: 600 };
+  assert.equal(outside({ x: 500, y: 400 }, r), false);
+  assert.equal(outside({ x: 100, y: 700 }, r), false, "on the edge = inside");
+  assert.equal(outside({ x: 99, y: 400 }, r), true);
+  assert.equal(outside({ x: 500, y: 701 }, r), true);
+});
+
+t("coalescing: a burst gives one read, at most one per gap; smoothing share", () => {
+  assert.deepEqual(nextRead(1000, null, null), { at: 1000, schedule: true }, "first read at once");
+  assert.deepEqual(nextRead(1100, 1000, null), { at: 1000 + EVENT_GAP_MS, schedule: true }, "too soon: waits for the gap");
+  assert.deepEqual(nextRead(1200, 1000, 1500), { at: 1500, schedule: false }, "one pending: nothing new");
+  assert.deepEqual(nextRead(5000, 1000, null), { at: 5000, schedule: true });
+  // a burst of 50 events within 1 s -> reads at most every gap
+  let last = null, pending = null, reads = 0;
+  for (let now = 0; now <= 1000; now += 20) {
+    if (pending !== null && now >= pending) { reads++; last = pending; pending = null; }
+    const r = nextRead(now, last, pending); if (r.schedule) pending = r.at;
+  }
+  assert.ok(reads <= 1000 / EVENT_GAP_MS + 1, `reads ${reads}`);
+  assert.equal(smoothShare(0, 400), 0); assert.equal(smoothShare(200, 400), 0.5); assert.equal(smoothShare(999, 400), 1);
+  assert.equal(smoothShare(0, 0), 1, "no smoothing: at once");
 });
 
 console.log(`test-core: ${n} passed`);

@@ -2,7 +2,7 @@
 // blur, tone, separate sides) and the shader's perimeter walk (its JS twin): continuous, agrees with the bake's
 import assert from "node:assert/strict";
 import { analyse, edgesOf, bakeEdge, perimeterAt, crop, blurLoop, blurRadii, EDGE_N, EDGE_ROWS } from "../scripts/analyse.mjs";
-import { perimeterPos, ringRects, ringGeometry } from "../scripts/glow-mesh.mjs";
+import { perimeterPos, ringRects, ringGeometry, frameReach } from "../scripts/glow-mesh.mjs";
 import { toOklab, toOklch } from "../scripts/shared/color/index.mjs";
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
@@ -21,6 +21,13 @@ t("analyse: the black frame is trimmed; palette and mean come from the picture i
   const hues = a.palette.map((p) => toOklch(p.lab)[2]).sort((x, y) => x - y);
   assert.ok(hues[0] < 45 && hues[1] > 240, `red and blue: ${hues}`);
   assert.ok(a.mean.lab[0] > 0.3, "the mean is not pulled down by the frame");
+});
+
+t("analyse {palette: false} (continuous live reads): same trim and mean, no palette", () => {
+  const full = analyse(framed), lean = analyse(framed, { palette: false });
+  assert.deepEqual(lean.palette, []);
+  assert.deepEqual(lean.trim, full.trim);
+  assert.deepEqual(lean.mean, full.mean);
 });
 
 t("crop: rows copied; whole picture returned as is", () => {
@@ -117,7 +124,13 @@ t("ring: four bands clipped to the scene's rect; geometry 4 vertices / 6 indices
   assert.equal(r.length, 4);
   assert.deepEqual(r[0], [0, 0, 1000, 100]);
   assert.deepEqual(r[3], [900, 100, 1000, 700]);
-  assert.equal(ringRects(map, 100, map).length, 0, "no padding: nothing to draw");
+  assert.equal(ringRects(map, 100, map).length, 0, "clipped to the map itself: nothing");
+  // unclipped (how the board draws it): a scene without padding still gets its ring past the scene's rect
+  const free = ringRects(map, 100);
+  assert.equal(free.length, 4);
+  assert.deepEqual(free[0], [0, 0, 1000, 100]);
+  assert.deepEqual(free[2], [0, 100, 100, 700]);
+  assert.ok(frameReach(map) >= 20 * 800, "layer B's frame reaches far past any view");
   const g = ringGeometry(r); assert.equal(g.pos.length, 32); assert.equal(g.idx.length, 24);
 });
 
