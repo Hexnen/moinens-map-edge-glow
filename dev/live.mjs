@@ -48,7 +48,7 @@ export async function mode(m, preset = null) {
 
 /** GPU time of the glow mesh's draw (its _render wrapped in a timer query, the batch flushed round it) over n stepped frames */
 export async function mesh({ n = 120, which = "A" } = {}) {
-  const dbg = API().debug(), m = (which === "B" ? dbg.over : which === "C" ? dbg.beyond : dbg.mesh)?.mesh;
+  const dbg = API().debug(), m = (which === "B" ? dbg.over : which === "C" ? dbg.beyond : which === "L" ? dbg.light : dbg.mesh)?.mesh;
   if (!m) return null;
   const R = canvas.app.renderer, gl = R.gl, ext = gl.getExtension("EXT_disjoint_timer_query_webgl2");
   if (!ext) return { error: "no EXT_disjoint_timer_query_webgl2" };
@@ -137,6 +137,8 @@ export function glCounts() {
     meshInPrimary: canvas.primary.children.filter((c) => c.name === ID).length,
     overInRendered: (canvas.visibility?.parent?.children ?? []).filter((c) => c.name === `${ID}-over`).length,
     beyondInRendered: (canvas.visibility?.parent?.children ?? []).filter((c) => c.name === `${ID}-beyond`).length,
+    seenInRendered: (canvas.visibility?.parent?.children ?? []).filter((c) => c.name === `${ID}-seen`).length,
+    lightInIllumination: (canvas.effects?.illumination?.lights?.children ?? []).filter((c) => c.name === `${ID}-light`).length,
     tickers: canvas.app.ticker.count,
     stats: { ...API().debug().stats, analyseMs: undefined, bakeMs: undefined }
   };
@@ -205,4 +207,138 @@ export async function recReal(name, ms, steps = [], { fps = 30 } = {}) {
   try { await FP.createDirectory("data", "mmeg-rec"); } catch { /* there */ }
   await FP.upload("data", "mmeg-rec", new File([blob], `${name}.webm`, { type: "video/webm" }), {}, { notify: false });
   return { bytes: blob.size, path: `mmeg-rec/${name}.webm`, frames };
+}
+
+/* -------------------------------------------- */
+/*  The seen source (2026-12-03)                */
+/* -------------------------------------------- */
+// const G = await import("/modules/moinens-map-edge-glow/dev/live.mjs?v=2")
+//   await G.litScene({src, name})       a test scene (night, token vision, padding): a flickering torch at the left edge, a red siren
+//                                       at the top edge, a green lamp at the right edge behind a wall (a player in the map cannot
+//                                       see it), a blue lamp token to walk along the bottom edge, Test Gracz 1's token inside the map
+//                                       -> {sceneId, ids}
+//   G.edgeAt(side, f, row)              the glow's edge colour shown now at a side / fraction (row 0 near) -> [r, g, b] 0..255
+//   G.sides()                           mean edge colour per side (row 0) now
+//   await G.seenCost({n})               GPU ms of the copy (blit) and the reduction (timer queries) over n armed frames; CPU ms
+//   G.recStart(fps) / await G.recStop() a webm of the canvas in a page variable; G.recChunk(i, size) its base64 parts
+//   await G.walk(tokenId, pts, ms)       a token walked along points (its light moves; animated by Foundry)
+
+const SIDES_ = ["top", "right", "bottom", "left"];
+
+export async function litScene({ src, name = "ZZ-mmeg-lit", w = 1536, h = 1024, grid = 40, darkness = 0.85, padding = 0.25 } = {}) {
+  const old = game.scenes.getName(name);
+  if (old) await old.delete();
+  const s = await Scene.create({ name, width: w, height: h, padding, tokenVision: true, grid: { size: grid, distance: 5 },
+    environment: { darknessLevel: darkness, globalLight: { enabled: false } }, fog: { exploration: true },
+    levels: [{ name: "L", background: { src } }] });
+  await show(s.id);
+  const r = canvas.dimensions.sceneRect, u = (px) => (px / grid) * 5;   // px -> distance units
+  const L = (x, y, config) => ({ x: r.x + x, y: r.y + y, config: { dim: u(260), bright: u(110), alpha: 0.6, luminosity: 0.5, ...config } });
+  const lights = await s.createEmbeddedDocuments("AmbientLight", [
+    L(60, h * 0.5, { color: "#ff8a2a", animation: { type: "torch", speed: 6, intensity: 8 } }),
+    L(w * 0.5, 60, { color: "#ff1a1a", animation: { type: "siren", speed: 4, intensity: 6 } }),
+    L(w - 60, h * 0.5, { color: "#22ff55", animation: { type: "pulse", speed: 3, intensity: 5 } })
+  ]);
+  // a wall that hides the green lamp (right edge) from the player's token
+  await s.createEmbeddedDocuments("Wall", [{ c: [r.x + w - 260, r.y + 20, r.x + w - 260, r.y + h - 20] }]);
+  const actor = game.actors.find((a) => a.type) ?? null;
+  const p1 = game.users.getName("Test Gracz 1");
+  const tok = (x, y, extra) => ({ actorId: actor?.id ?? null, actorLink: false, x: r.x + x, y: r.y + y, width: 1, height: 1, texture: { src: "icons/svg/mystery-man.svg" }, ...extra });
+  const tokens = await s.createEmbeddedDocuments("Token", [
+    tok(w * 0.55, h - 120, { name: "MMEG player", sight: { enabled: true, range: u(520) }, ownership: p1 ? { default: 0, [p1.id]: 3 } : {} }),
+    tok(120, h - 80, { name: "MMEG lamp", sight: { enabled: false }, light: { dim: u(300), bright: u(120), color: "#2a6bff", alpha: 0.8, luminosity: 0.5 } })
+  ]);
+  return { sceneId: s.id, lights: lights.map((l) => l.id), tokens: tokens.map((t) => t.id), player: p1?.id ?? null };
+}
+
+/** the edge texture shown now (the crossfade included) at perimeter side / fraction, row 0..2 -> [r, g, b] */
+export function edgeAt(side, f, row = 0) {
+  const E = API().debug(), e = E.mesh?.edges ?? E.over?.edges;
+  if (!e) return null;
+  const r = canvas.dimensions.sceneRect, W = r.width, H = r.height, P = 2 * (W + H);
+  const s = side === "top" ? f * W : side === "right" ? W + f * H : side === "bottom" ? W + H + (1 - f) * W : 2 * W + H + (1 - f) * H;
+  const N = e.to.baseTexture.width, i = Math.min(N - 1, Math.floor((s / P) * N)), m = e.share();
+  const at = (t) => [0, 1, 2].map((k) => t.baseTexture.resource.data[(row * N + i) * 4 + k]);
+  const a = at(e.from), b = at(e.to);
+  return a.map((v, k) => Math.round(v + (b[k] - v) * m));
+}
+
+export function sides() {
+  const out = {};
+  for (const s of SIDES_) {
+    const c = [0, 0, 0];
+    for (let f = 0.05; f < 1; f += 0.1) edgeAt(s, f).forEach((v, k) => (c[k] += v / 10));
+    out[s] = c.map(Math.round);
+  }
+  return out;
+}
+
+/** GPU ms of the capture's blit and of the reduction that follows it, over n captures (timer queries round both) */
+export async function seenCost({ n = 30 } = {}) {
+  const S = API().debug().seen;
+  if (!S) return { error: "no seen source" };
+  const R = canvas.app.renderer, gl = R.gl, ext = gl.getExtension("EXT_disjoint_timer_query_webgl2");
+  if (!ext) return { error: "no timer query" };
+  const blit = [], red = [], cpuBlit = [];
+  const node = S.cap.node, orig = node.render;
+  node.render = function (r) {
+    if (!S.cap.armed) return orig.call(this, r);
+    r.batch.flush();
+    const q = gl.createQuery(); gl.beginQuery(ext.TIME_ELAPSED_EXT, q);
+    const t0 = performance.now();
+    try { return orig.call(this, r); } finally { cpuBlit.push(performance.now() - t0); gl.endQuery(ext.TIME_ELAPSED_EXT); blit.push(q); }
+  };
+  const C = await import("../scripts/shared/color/index.mjs");
+  const before = API().debug().stats.seenReads;
+  await wait(n * 1000 / (S.hz || 6) + 1500);
+  node.render = orig;
+  const done = async (qs) => {
+    const end = performance.now() + 4000;
+    while (performance.now() < end && qs.some((x) => !gl.getQueryParameter(x, gl.QUERY_RESULT_AVAILABLE))) await wait(20);
+    const ms = qs.filter((x) => gl.getQueryParameter(x, gl.QUERY_RESULT_AVAILABLE)).map((x) => gl.getQueryParameter(x, gl.QUERY_RESULT) / 1e6);
+    qs.forEach((x) => gl.deleteQuery(x));
+    return { n: ms.length, med: r3(q(ms, 0.5)), p95: r3(q(ms, 0.95)), max: r3(Math.max(0, ...ms)) };
+  };
+  // the blit queries resolved first: on ANGLE a query begun while others are pending also counted queued frame work
+  const blitMs = await done(blit);
+  // the reduction alone, measured the same way on the last copy
+  for (let i = 0; i < 10 && S.cap.rt; i++) {
+    // finish first: on ANGLE the query otherwise also counts the frame still queued before it (5.5 ms instead of 0.11)
+    gl.finish();
+    const q = gl.createQuery(); gl.beginQuery(ext.TIME_ELAPSED_EXT, q);
+    const p = C.readTextureAsync(S.cap.rt, { maxSide: 256, opaque: true });
+    gl.endQuery(ext.TIME_ELAPSED_EXT); red.push(q); await p; await wait(50);
+  }
+  const st = API().debug().stats, last = (a) => a.slice(-n);
+  const sum = (a) => ({ med: r3(q(a, 0.5)), p95: r3(q(a, 0.95)), max: r3(Math.max(0, ...a)) });
+  return { reads: st.seenReads - before, screen: `${R.view.width}x${R.view.height}`, res: R.resolution, gpuBlit: blitMs, gpuReduce: await done(red),
+    cpuBlitCall: sum(cpuBlit), cpuAfterRead: sum(last(st.seenAsyncMs)), copyToApplied: sum(last(st.seenMs)), visionTests: sum(last(st.seenTests)) };
+}
+
+let REC = null;
+export function recStart(fps = 30) {
+  const V = canvas.app.view, st = V.captureStream(fps);
+  const rc = new MediaRecorder(st, { mimeType: "video/webm;codecs=vp9", videoBitsPerSecond: 6e6 }), parts = [];
+  rc.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
+  rc.start(500);
+  REC = { rc, parts, b64: null };
+  return true;
+}
+export async function recStop() {
+  const R = REC;
+  await new Promise((r) => { R.rc.onstop = r; R.rc.stop(); });
+  const buf = new Uint8Array(await new Blob(R.parts, { type: "video/webm" }).arrayBuffer());
+  let s = ""; for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+  R.b64 = btoa(s);
+  return R.b64.length;
+}
+export const recChunk = (i, size = 4e6) => REC.b64.slice(i * size, (i + 1) * size);
+
+/** a token walked through scene points (relative to the map's top-left) with Foundry's movement animation */
+export async function walk(tokenId, pts, ms = 6000) {
+  const r = canvas.dimensions.sceneRect, doc = canvas.scene.tokens.get(tokenId);
+  for (const [x, y] of pts) {
+    await doc.update({ x: r.x + x, y: r.y + y }, { animation: { duration: ms / pts.length } });
+    await wait(ms / pts.length);
+  }
 }

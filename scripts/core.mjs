@@ -232,3 +232,26 @@ export const falloffIndex = (kind) => Math.max(0, FALLOFFS.indexOf(kind));
 
 /** Ease of the colour transition (smoothstep) */
 export const ease = (t) => { const x = Math.min(1, Math.max(0, t)); return x * x * (3 - 2 * x); };
+
+/**
+ * Foundry's primary ambience filter (PrimaryCanvasGroupAmbienceFilter, computeAmbienceParameters) at darkness `dl`, from its
+ * uniforms u (null / disabled: none) -> {v: [luminosity, saturation, shadows, intensity], tint: [r, g, b] linear}: what layer A
+ * undoes (glow-mesh unAmbience). Line for line as Foundry computes it per pixel; here once for the scene's darkness.
+ */
+export function ambienceAt(u, enabled, dl) {
+  const none = { v: [0, 0, 0, 0], tint: [1, 1, 1] };
+  if (!u || !enabled) return none;
+  const d = Math.min(1, Math.max(0, Number(dl) || 0)), cycle = !!u.cycle;
+  const mix = (a, b) => a * (1 - d) + b * d;
+  const bI = +u.baseIntensity || 0, dI = +u.darkIntensity || 0;
+  const bt = [...(u.baseTint ?? [1, 1, 1])], dt = [...(u.darkTint ?? [1, 1, 1])];
+  let tint = [1, 1, 1];
+  if (bI > 0) tint = cycle && dI > 0 ? bt.map((v, i) => mix(v, dt[i])) : bt;
+  else if (dI > 0 && cycle) tint = dt;
+  const lb = cycle ? mix(+u.baseLuminosity || 0, +u.darkLuminosity || 0) : +u.baseLuminosity || 0;
+  const lum = lb * (lb >= 0 ? 1.2 : 0.8);
+  const sh = (cycle ? mix(+u.baseShadows || 0, +u.darkShadows || 0) : +u.baseShadows || 0) * 0.15;
+  const it = cycle ? mix(bI * bI, dI * dI) : bI * bI;
+  const sat = cycle ? mix(+u.baseSaturation || 0, +u.darkSaturation || 0) : +u.baseSaturation || 0;
+  return { v: [lum, sat, sh, it], tint };
+}

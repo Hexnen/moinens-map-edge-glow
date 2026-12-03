@@ -1,6 +1,6 @@
 // node dev/test-core.mjs — modes, presets, cleaning, the world -> scene -> client merge, the flat colours, falloff curves
 import assert from "node:assert/strict";
-import { MODES, SOURCES, FADE_END_FROM, PRESET_VALUES, GLOW_RANGES, LIVE, EVENT_GAP_MS, resolve, cleanFlag, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex, layerFor, outside, nextRead, smoothShare } from "../scripts/core.mjs";
+import { MODES, SOURCES, FADE_END_FROM, PRESET_VALUES, GLOW_RANGES, LIVE, EVENT_GAP_MS, resolve, cleanFlag, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex, layerFor, outside, nextRead, smoothShare, ambienceAt } from "../scripts/core.mjs";
 import { toOklab, toOklch, hex, fromOklab } from "../scripts/shared/color/index.mjs";
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
@@ -157,6 +157,22 @@ t("coalescing: a burst gives one read, at most one per gap; smoothing share", ()
   assert.ok(reads <= 1000 / EVENT_GAP_MS + 1, `reads ${reads}`);
   assert.equal(smoothShare(0, 400), 0); assert.equal(smoothShare(200, 400), 0.5); assert.equal(smoothShare(999, 400), 1);
   assert.equal(smoothShare(0, 0), 1, "no smoothing: at once");
+});
+
+t("ambienceAt: Foundry's ambience filter parameters (what layer A undoes)", () => {
+  const none = { v: [0, 0, 0, 0], tint: [1, 1, 1] };
+  assert.deepEqual(ambienceAt(null, true, 0.5), none);
+  const u = { cycle: true, baseTint: [1, 0, 0], baseIntensity: 0, baseLuminosity: 0, baseSaturation: 0, baseShadows: 0,
+    darkTint: [0.06, 0, 1], darkIntensity: 0, darkLuminosity: -0.25, darkSaturation: 0, darkShadows: 0 };
+  assert.deepEqual(ambienceAt(u, false, 0.85), none, "filter off: nothing to undo");
+  const a = ambienceAt(u, true, 0.85);
+  // Foundry's default dark luminosity: x0.83 at darkness 0.85 (measured on the padding 2026-12-03)
+  assert.ok(Math.abs(1 + a.v[0] - 0.83) < 0.002, `luminosity ${a.v[0]}`);
+  assert.deepEqual(a.tint, [1, 1, 1], "no intensity: no tint");
+  assert.equal(ambienceAt(u, true, 0).v[0], 0, "day: none");
+  const b = ambienceAt({ ...u, baseIntensity: 0.5, darkIntensity: 1, baseLuminosity: 0.5, darkSaturation: -1, darkShadows: 1 }, true, 1);
+  assert.deepEqual(b.tint, [0.06, 0, 1]); assert.equal(b.v[3], 1); assert.equal(b.v[1], -1); assert.ok(Math.abs(b.v[2] - 0.15) < 1e-9);
+  assert.ok(Math.abs(ambienceAt({ ...u, cycle: false, baseLuminosity: 0.5 }, true, 1).v[0] - 0.6) < 1e-9, "no cycle: base only, x1.2");
 });
 
 console.log(`test-core: ${n} passed`);

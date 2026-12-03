@@ -4,7 +4,7 @@
 // animation, coloration) and covered by this client's fog: what a player does not see is not in it.
 //
 // One capture node in the rendered group (render() does nothing unless armed: zero cost on other frames). Armed, it copies the
-// screen at half size into a RenderTexture (one framebuffer blit: a 2:1 linear blit is an exact 2 x 2 box filter, no shader,
+// frame at half size into a RenderTexture (one framebuffer blit: a 2:1 linear blit is an exact 2 x 2 box filter, no shader,
 // no read back). After the frame the shared reader (shared/color readTextureAsync, opaque: the screen's alpha is not coverage)
 // box-filters the copy down and reads it back behind a fence; the edge bands are then cut from it on the CPU (analyse.mjs
 // seenEdges) with the stage's transform recorded at the copy.
@@ -35,31 +35,40 @@ export class SeenCapture {
   }
 
   /**
-   * The blit (as Foundry's FramebufferSnapshot does it, at half size). Only the canvas itself is copied: when the frame is
-   * drawn into a render texture (a filter round the board) the stage transform does not map to it, so nothing is taken.
+   * The blit (as Foundry's FramebufferSnapshot does it, at half size) of what the frame drew so far: the canvas itself, or the
+   * render texture the board is drawn into (Foundry's SMAA filter round the stage). The view records how scene px map to it.
    */
   #copy(renderer) {
-    const fbSys = renderer.framebuffer, fb = fbSys.current;
-    if (fb) { this.skipped = "board drawn into a render texture"; return null; }
-    const gl = renderer.gl;
+    const fbSys = renderer.framebuffer, fb = fbSys.current, gl = renderer.gl;
     if (typeof gl.blitFramebuffer !== "function") { this.skipped = "no WebGL2"; return null; }
-    const view = renderer.view, W = view.width, H = view.height;
-    if (!(W > 0 && H > 0)) return null;
+    if (fb && fb.multisample > 0) { this.skipped = "multisampled target"; return null; }
+    const rts = renderer.renderTexture, vf = rts.viewportFrame, sf = rts.sourceFrame;
+    const W = Math.round(vf.width), H = Math.round(vf.height);
+    if (!(W > 0 && H > 0 && sf.width > 0 && sf.height > 0)) { this.skipped = "empty viewport"; return null; }
     const w = Math.max(1, Math.ceil(W / 2)), h = Math.max(1, Math.ceil(H / 2));
     if (!this.rt || this.rt.width !== w || this.rt.height !== h) {
       this.rt?.destroy(true);
       this.rt = PIXI.RenderTexture.create({ width: w, height: h, resolution: 1, scaleMode: PIXI.SCALE_MODES.LINEAR });
     }
     renderer.batch.flush();
-    const viewport = fbSys.viewport;
-    // the canvas is stored bottom up: read it flipped so the copy is top down like every PIXI render texture
+    const viewport = fbSys.viewport, x0 = Math.round(vf.x);
     fbSys.bind(this.rt.framebuffer, viewport);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-    gl.blitFramebuffer(0, H, W, 0, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.LINEAR);
-    fbSys.bind(null, viewport);
+    if (fb) {
+      // a render texture is stored top down like ours
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb.glFramebuffers[fbSys.CONTEXT_UID].framebuffer);
+      const y0 = Math.round(vf.y);
+      gl.blitFramebuffer(x0, y0, x0 + W, y0 + H, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+    } else {
+      // the canvas is stored bottom up: read flipped
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      const top = renderer.view.height - Math.round(vf.y);
+      gl.blitFramebuffer(x0, top, x0 + W, top - H, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+    }
+    fbSys.bind(fb, viewport);
+    // scene px -> the copied target's device px: (stage transform - sourceFrame origin) x (device / CSS)
     const m = canvas.stage.worldTransform;
     this.skipped = "";
-    return { rt: this.rt, view: { a: m.a, d: m.d, tx: m.tx, ty: m.ty, res: renderer.resolution, W, H, at: performance.now() } };
+    return { rt: this.rt, view: { a: m.a, d: m.d, tx: m.tx - sf.x, ty: m.ty - sf.y, res: W / sf.width, W, H, at: performance.now() } };
   }
 
   destroy() {

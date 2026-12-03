@@ -16,13 +16,17 @@
 //   B, "frame": players over the fog. A child of the rendered group right after the visibility group (over the fog, under the
 //      interface: grid, drawings, templates, token borders), 4 quads covering everything outside the map (far out), multiplied
 //      by the scene's ambient colour itself (darkness), alpha-blended so it can fade when a player's token walks into the padding.
-//   The seen source (the edge as lit on screen, seen.mjs) is already lit and darkened: B and C then multiply by nothing, and
-//   layer A, which Foundry's lighting multiplies by the padding's illumination (the scene's darkness), escapes it with a fourth
-//   mesh, L, "light": a child of the illumination layer's lights (MAX_COLOR like every light) round the map that raises the
-//   illumination there to the glow's own brightness (max of its channels; 1 under global light), while A draws its colour divided
-//   by that illumination. The product is the glow's colour, even at night: near a lit edge the glow lights the padding (and
-//   whatever stands in it) as the picture would light a wall. Far from the map L falls under the scene's darkness and changes
-//   nothing.
+//   Every layer draws the same final colour: the map source's colours times the scene's ambient (darkness), the seen source's
+//   (the edge as lit on screen, seen.mjs) as they are. Layer A goes through two of Foundry's steps the others skip, both undone:
+//   - the lighting multiplies the padding by its illumination (the ambient there, plus lights that reach into it). A fourth
+//     mesh, L, "light", a child of the illumination layer's lights (MAX_COLOR like every light) over the same padding, raises
+//     it to need = max(the glow's brightest channel / the ambience's dimming, the ambient's) (at most 1; 1 under global
+//     light), and A draws its colour divided by need: the product is the glow's colour, at night too. Near a lit edge the
+//     glow lights the padding (and whatever stands in it) as the picture would light a wall; elsewhere L changes nothing (need = the ambient); Foundry's lights reaching into
+//     the padding still light it where they are brighter than need;
+//   - the primary group's ambience filter (the scene's luminosity, saturation, shadows, tint for its darkness; Foundry's
+//     default luminosity -0.25 at full darkness made A x0.83 at darkness 0.85: a seam at the canvas rectangle, measured
+//     2026-12-03). A draws the filter's inverse (unAmbience), so after it the colour is the glow's again.
 // A covers the whole padding (out to the canvas rectangle), so the glow never ends at a seam: past its reach A draws the
 // background colour as Foundry does, over Foundry's faint padding shade, and meets layer C at the canvas rectangle.
 // All of them read the same EdgeTextures.
@@ -54,13 +58,39 @@ uniform float uFalloff;   // 0 linear, 1 smooth, 2 exp
 uniform float uDither;    // 0 / 1
 uniform float uAlpha;     // layer B: fades the whole layer; layer A: 1
 uniform vec3 uBase;       // the background colour (sRGB 0..1)
-uniform vec3 uAmbient;    // layers B, C (the map source): the ambient colour (darkness); layer A and the seen source: white
+uniform vec3 uAmbient;    // the map source: the scene's ambient colour (darkness); the seen source (lit already): white
 uniform float uSeen;      // 1: the seen source (the background colour crossfades with the edges: uBase0 -> uBase1)
 uniform vec3 uBase0;      // the seen source: the previous background colour (sRGB 0..1)
 uniform vec3 uBase1;      // the seen source: the background colour now
 uniform float uOut;       // 0 the colour; 1 "light" (mesh L: the illumination the colour needs); 2 the colour divided by it (A)
-uniform vec3 uIllum;      // the padding's illumination under the scene's darkness (Foundry's baseline; mesh A of the seen source)
+uniform vec3 uIllum;      // the scene's ambient colour (A, L: the least illumination L gives the padding)
 uniform float uForce;     // 1: L raises the illumination to white (global light: Foundry's own is unknown, the padding goes lit)
+uniform vec4 uAmb;        // A: the primary group's ambience filter at the scene's darkness (core.mjs ambienceAt): luminosity,
+uniform vec3 uAmbTint;    //   saturation, shadows, tint intensity; + the tint (linear). A draws its inverse: the filter undoes it
+const vec3 BT709 = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 toLin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
+vec3 toSrgb(vec3 c) { return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }
+
+// the colour X with Foundry's ambience filter (PrimaryCanvasGroupAmbienceFilter, run over the whole primary group, padding
+// too) of X = y: its steps undone in reverse (tint and saturation keep the luminance, so both invert exactly)
+vec3 unAmbience(vec3 y) {
+  vec3 l = toLin(y);
+  float c = dot(BT709, l);
+  if (uAmb.w > 0.0 && uAmb.w < 1.0) {
+    float t = dot(BT709, uAmbTint);
+    vec3 g = c <= t ? uAmbTint * (c / max(t, 1e-4)) : mix(uAmbTint, vec3(1.0), (c - t) / max(1.0 - t, 1e-4));
+    l = (l - uAmb.w * g) / (1.0 - uAmb.w);
+  }
+  if (uAmb.y > -1.0 && uAmb.y != 0.0) l = vec3(c) + (l - vec3(c)) / (1.0 + uAmb.y);
+  vec3 x = toSrgb(clamp(l, 0.0, 1.0));
+  if (uAmb.x != 0.0) x /= 1.0 + uAmb.x;
+  if (uAmb.z > 0.0) {
+    float l0 = dot(BT709, x * x);
+    if (l0 > 0.0 && l0 < uAmb.z) x *= pow(uAmb.z / l0, 1.0 / 3.0);
+  }
+  return clamp(x, 0.0, 1.0);
+}
 const float HALF_PI = 1.5707963;
 
 // linear and exp end with a slope: bent flat from 0.6 of the reach (no line round the glow); smooth ends flat itself
@@ -108,9 +138,13 @@ void main() {
   }
   col *= uAmbient;
   if (uOut > 0.5) {
-    float need = uForce > 0.5 ? 1.0 : max(col.r, max(col.g, col.b));
+    // the illumination the padding gets from L: at least the scene's ambient (Foundry's own padding illumination never exceeds
+    // it: then L wins and the product is exact), at least the glow's brightest channel (so the division stays <= 1)
+    // ... and enough that undoing a darkening ambience (luminosity < 0: x 1 / (1 + it)) stays <= 1 too (no clamp, no seam)
+    float dim = uAmb.x < 0.0 ? max(1.0 + uAmb.x, 0.05) : 1.0;
+    float need = uForce > 0.5 ? 1.0 : min(1.0, max(max(col.r, max(col.g, col.b)) / dim, max(uIllum.r, max(uIllum.g, uIllum.b))));
     if (uOut < 1.5) { gl_FragColor = vec4(vec3(need), 1.0); return; }
-    col = clamp(col / max(max(uIllum, vec3(need)), vec3(1.0 / 255.0)), 0.0, 1.0);
+    col = unAmbience(clamp(col / max(need, 1.0 / 255.0), 0.0, 1.0));
   }
   float n = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
   col += (n - 0.5) / 255.0 * uDither;
@@ -234,7 +268,8 @@ export class GlowMesh {
       uRect: new Float32Array(4), uReach: 1, uRho: 0, uStrength: edges ? 0.7 : 0, uAmount: 0, uFalloff: 1, uDither: 1,
       uAlpha: 1, uBase: new Float32Array(3), uAmbient: new Float32Array([1, 1, 1]),
       uSeen: 0, uBase0: edges?.base0 ?? new Float32Array(3), uBase1: edges?.base1 ?? new Float32Array(3),
-      uOut: light ? 1 : 0, uIllum: new Float32Array([1, 1, 1]), uForce: 0
+      uOut: light ? 1 : 0, uIllum: new Float32Array([1, 1, 1]), uForce: 0,
+      uAmb: new Float32Array([0, 0, 0, 0]), uAmbTint: new Float32Array([1, 1, 1])
     };
     this.edges = edges;
     this.shader = P.Shader.from(VERT, FRAG, this.uniforms);
@@ -283,18 +318,20 @@ export class GlowMesh {
   }
 
   /**
-   * look: {base "#rrggbb", strength, falloff index, dither bool, ambient [r, g, b] 0..1, seen bool (the seen source), illum
-   * [r, g, b] (layer A of the seen source: the padding's illumination), force bool (L: raise to white)}
+   * look: {base "#rrggbb", strength, falloff index, dither bool, ambient [r, g, b] 0..1, seen bool (the seen source's base
+   * colours), illum [r, g, b] (A, L: the scene's ambient colour), force bool (L: raise to white, global light), amb {v [4],
+   * tint [3]} (A: the ambience filter to undo, core.mjs ambienceAt)}
    */
-  setLook({ base, strength, falloff, dither, ambient, seen, illum, force }) {
+  setLook({ base, strength, falloff, dither, ambient, seen, illum, force, amb }) {
     const u = this.uniforms;
     if (seen !== undefined) {
       u.uSeen = seen ? 1 : 0;
-      // layer A divides by the illumination only with the seen source (its colours are lit already)
-      if (!this.over && !this.light) u.uOut = seen ? 2 : 0;
+      // layer A always divides by the illumination L gives the padding (both sources: L is always there with A)
+      if (!this.over && !this.light) u.uOut = 2;
     }
     if (illum) { u.uIllum[0] = illum[0]; u.uIllum[1] = illum[1]; u.uIllum[2] = illum[2]; }
     if (force !== undefined) u.uForce = force ? 1 : 0;
+    if (amb) { u.uAmb.set(amb.v); u.uAmbTint.set(amb.tint); }
     if (base) rgbInto(u.uBase, base);
     if (strength !== undefined) u.uStrength = this.edges ? strength : 0;
     if (falloff !== undefined) u.uFalloff = falloff;

@@ -15,12 +15,12 @@
 //   under the scene's darkness. Its colours are lit already: layer A escapes Foundry's lighting through mesh L (glow-mesh.mjs).
 // Everything is per client and deterministic (every client computes the same), nothing is written to the server unless the
 // GM saves a fixed colour in a scene.
-import { MODULE_ID, MODES, PRESETS, QUALITIES, LIVE, SOURCES, TRANSITION_RANGE, LIVE_HZ_RANGE, SMOOTH_RANGE, PRESET_VALUES, resolve, cleanFlag, cleanGlow, cleanTone, flatColors, flatHexFor, labOfHex, falloffIndex, ease, layerFor, outside, nextRead, toned } from "./core.mjs";
+import { MODULE_ID, MODES, PRESETS, QUALITIES, LIVE, SOURCES, TRANSITION_RANGE, LIVE_HZ_RANGE, SMOOTH_RANGE, PRESET_VALUES, resolve, cleanFlag, cleanGlow, cleanTone, flatColors, flatHexFor, labOfHex, falloffIndex, ease, layerFor, outside, nextRead, toned, ambienceAt } from "./core.mjs";
 import { analyse, edgesOf, bakeEdge, seenEdges, bandPoint, mergeSeen, scaleEdges, meanEdges, newHold, pictureRect } from "./analyse.mjs";
 import { SeenCapture } from "./seen.mjs";
 import { GlowMesh, EdgeTextures } from "./glow-mesh.mjs";
 import { MapSource, sourceSide, tilesOver, damageLayer, hasVideo } from "./source.mjs";
-import { readTexture, readTextureAsync, forgetTexture, disposeReader, mixOklab, fromOklab, toOklab, hex, deltaE, sampleAt, srgbToLinear, linearToSrgb, VERSION as COLOR_VERSION } from "./shared/color/index.mjs";
+import { readTextureAsync, forgetTexture, disposeReader, mixOklab, fromOklab, toOklab, hex, deltaE, sampleAt, srgbToLinear, linearToSrgb, VERSION as COLOR_VERSION } from "./shared/color/index.mjs";
 import { registerSceneConfig } from "./scene-config.mjs";
 import { GlowConfig } from "./glow-config.mjs";
 
@@ -34,7 +34,7 @@ const HOLD_MS = 4000;             // the seen source: an edge no longer seen fad
 
 /** analyses per map: key -> {pix, an, edges: Map(depth -> edges), bakes: Map(key -> Uint8Array), video} (LRU) */
 const cache = new Map();
-const stats = { seenReads: 0, seenMs: [], seenAsyncMs: [], seenTests: [], seenSkipped: 0, seenOff: 0, lights: 0, lightsDestroyed: 0, captures: 0, capturesDestroyed: 0, analyses: 0, analyseMs: [], bakes: 0, bakeMs: [], meshes: 0, meshesDestroyed: 0, overs: 0, oversDestroyed: 0, beyonds: 0, beyondsDestroyed: 0, transitions: 0, conflicts: 0, liveReads: 0, liveMs: [], liveAsyncMs: [], liveSkipped: 0 };
+const stats = { seenReads: 0, seenMs: [], seenAsyncMs: [], seenTests: [], seenSkipped: 0, seenOff: 0, lights: 0, lightsDestroyed: 0, captures: 0, capturesDestroyed: 0, analyses: 0, analyseMs: [], readMs: [], bakes: 0, bakeMs: [], meshes: 0, meshesDestroyed: 0, overs: 0, oversDestroyed: 0, beyonds: 0, beyondsDestroyed: 0, transitions: 0, conflicts: 0, liveReads: 0, liveMs: [], liveAsyncMs: [], liveSkipped: 0 };
 const pushMs = (arr, ms) => { arr.push(+ms.toFixed(2)); if (arr.length > 50) arr.shift(); };
 
 const state = {
@@ -43,6 +43,7 @@ const state = {
   mesh: null,           // layer A: GlowMesh round the map in the primary group (glow mode), or null
   over: null,           // layer B: GlowMesh over the fog outside the map (players on token-vision scenes), or null
   beyond: null,         // layer C: GlowMesh past the canvas rectangle (where Foundry draws nothing), or null
+  border: null,         // Foundry's canvas-rectangle outline while hidden under the glow: {style, alpha} (its own alpha), or null
   light: null,          // the seen source: mesh L in the illumination layer's lights (layer A escapes Foundry's lighting), or null
   seen: null,           // the seen source: {cap: SeenCapture, hold, busy, next, tick, merged} while the glow reads the screen
   edges: null,          // EdgeTextures both layers read (glow mode), or null
@@ -149,27 +150,49 @@ function remember(key, entry) {
   return entry;
 }
 
-/** The analysis of a texture (cached; a video is read from its current frame). null when it cannot be read. */
-export function entryOfTexture(tex, src = "", { fresh = false, cachedOnly = false } = {}) {
+/** reads of map pictures under way: key -> Promise<entry | null> */
+const reading = new Map();
+
+/**
+ * The analysis of a texture, from the cache. A miss (or fresh) starts the read (async: no readback stall on the main thread)
+ * and returns what the cache has meanwhile (null the first time); `then` runs when the read is in (the board: a refresh).
+ */
+export function entryOfTexture(tex, src = "", { fresh = false, cachedOnly = false, then = null } = {}) {
   if (!tex || tex === PIXI.Texture.EMPTY || !tex.baseTexture?.valid) return null;
+  const key = keyOf(src, tex), had = cache.get(key) ?? null;
+  if (had && !fresh) { cache.delete(key); cache.set(key, had); return had; }
+  if (!cachedOnly) entryOfTextureAsync(tex, src, { fresh }).then((e) => { if (e && then) then(e); });
+  return had;
+}
+
+/** The analysis of a texture (cached; a video is read from its current frame), read without a stall -> Promise<entry | null> */
+export function entryOfTextureAsync(tex, src = "", { fresh = false } = {}) {
+  if (!tex || tex === PIXI.Texture.EMPTY || !tex.baseTexture?.valid) return Promise.resolve(null);
   const key = keyOf(src, tex), video = isVideo(tex);
-  if (!fresh && cache.has(key)) { const e = cache.get(key); cache.delete(key); cache.set(key, e); return e; }
-  if (cachedOnly) return null;
+  if (!fresh && cache.has(key)) return Promise.resolve(cache.get(key));
+  if (reading.has(key)) return reading.get(key);
   const t0 = performance.now();
-  let pix = null;
-  try { pix = readTexture(tex, { maxSide: READ_SIDE, cache: false }); } catch (e) { warnOnce("read", e); }
-  if (!pix) return null;
-  const an = analyse(pix);
-  const ms = performance.now() - t0;
-  stats.analyses++; stats.analyseMs.push(+ms.toFixed(2)); if (stats.analyseMs.length > 50) stats.analyseMs.shift();
-  return remember(key, { key, pix, an, edges: new Map(), bakes: new Map(), video });
+  const job = readTextureAsync(tex, { maxSide: READ_SIDE }).then((pix) => {
+    if (!pix) return null;
+    const t1 = performance.now();
+    const an = analyse(pix);
+    const ms = performance.now() - t1;
+    stats.analyses++; stats.analyseMs.push(+ms.toFixed(2)); if (stats.analyseMs.length > 50) stats.analyseMs.shift();
+    stats.readMs.push(+(t1 - t0).toFixed(2)); if (stats.readMs.length > 50) stats.readMs.shift();
+    return remember(key, { key, pix, an, edges: new Map(), bakes: new Map(), video });
+  }).catch((e) => { warnOnce("read", e); return null; }).finally(() => reading.delete(key));
+  reading.set(key, job);
+  return job;
 }
 
 /** The board's map analysis (null: no map picture or nothing readable) */
 function entryNow({ fresh = false, cachedOnly = false } = {}) {
   const mesh = background();
   if (!mesh || mesh.destroyed || !mesh.visible) return null;
-  return entryOfTexture(mesh.texture, canvas.level?.background?.src ?? "", { fresh, cachedOnly });
+  const sceneId = canvas.scene?.id;
+  // the board's map read in: show it (the scene is still the same)
+  const then = () => { if (canvas?.ready && canvas.scene?.id === sceneId) refresh(fresh ? "reread" : "ready"); };
+  return entryOfTexture(mesh.texture, canvas.level?.background?.src ?? "", { fresh, cachedOnly, then });
 }
 
 /** The baked edge texture of an entry for these glow options and map size (cached per entry) */
@@ -263,6 +286,7 @@ const frames = () => [state.over, state.beyond].filter((m) => m && !m.destroyed)
 const setAmount = (v) => { for (const m of meshes()) m.amount = v; };
 
 function destroyMesh() {
+  destroyLight();
   if (!state.mesh) return;
   state.mesh.destroy();
   state.mesh = null;
@@ -279,6 +303,7 @@ function destroyOver() {
 }
 
 function destroyBeyond() {
+  canvasBorder(false);
   if (!state.beyond) return;
   state.beyond.destroy();
   state.beyond = null;
@@ -292,16 +317,14 @@ function destroyLight() {
   stats.lightsDestroyed++;
 }
 
-/** the seen source off: its capture, its ticker, mesh L */
+/** the seen source off: its capture, its ticker */
 function dropSeen() {
   const S = state.seen;
-  if (S) {
-    if (S.tick) canvas?.app?.ticker?.remove(S.tick);
-    S.cap.destroy();
-    stats.capturesDestroyed++;
-    state.seen = null;
-  }
-  destroyLight();
+  if (!S) return;
+  if (S.tick) canvas?.app?.ticker?.remove(S.tick);
+  S.cap.destroy();
+  stats.capturesDestroyed++;
+  state.seen = null;
 }
 
 /** everything of ours off the board (a teardown, mode off) */
@@ -354,19 +377,25 @@ function ensureMesh(d, entry, smooth = 0) {
   if (m.mesh.parent !== primary) primary.addChild(m.mesh);
   // the whole padding (to the canvas rectangle): past the reach the background colour over Foundry's padding shade, no seam
   m.setRect(map, d.glow.reach * dims.size, dims.rect);
-  m.setLook({ base: state.shownHex || undefined, strength: d.glow.strength, falloff: falloffIndex(d.glow.falloff), dither: true, seen, ...lighting() });
-  if (seen) ensureLight(d); else destroyLight();
+  m.setLook({ base: state.shownHex || undefined, strength: d.glow.strength, falloff: falloffIndex(d.glow.falloff), dither: true, seen, ambient: ambientNow(), ...lighting() });
+  ensureLight(d);
   return true;
 }
 
-/** the padding's illumination under the scene's darkness (Foundry's baseline) and whether global light lights it */
+/** the scene's ambient colour under its darkness (the least illumination L gives the padding), whether global light lights it, and
+ *  the primary ambience filter A undoes */
 function lighting() {
-  let illum = [1, 1, 1], force = false;
-  try { illum = canvas.environment?.colors?.background?.rgb ?? illum; force = !!canvas.environment?.globalLightSource?.active; } catch { /* no board */ }
-  return { illum, force };
+  let illum = [1, 1, 1], force = false, amb;
+  try {
+    illum = canvas.environment?.colors?.background?.rgb ?? illum;
+    force = !!canvas.environment?.globalLightSource?.active;
+    const f = canvas.primary?._ambienceFilter;
+    amb = ambienceAt(f?.uniforms, f?.enabled, canvas.environment?.darknessLevel);
+  } catch { /* no board */ }
+  return { illum, force, amb };
 }
 
-/** Mesh L (the seen source): in the illumination layer's lights, the same rect as layer A; put back after each lighting refresh. */
+/** Mesh L (always with A): in the illumination layer's lights, the same rect as layer A; put back after each lighting refresh. */
 function ensureLight(d) {
   const lights = canvas.effects?.illumination?.lights, dims = canvas.dimensions;
   if (!lights || !dims) { destroyLight(); return; }
@@ -377,7 +406,7 @@ function ensureLight(d) {
   const L = state.light;
   if (L.mesh.parent !== lights) lights.addChild(L.mesh);
   L.setRect(dims.sceneRect, d.glow.reach * dims.size, dims.rect);
-  L.setLook({ base: state.shownHex || undefined, strength: d.glow.strength, falloff: falloffIndex(d.glow.falloff), seen: true, ...lighting() });
+  L.setLook({ base: state.shownHex || undefined, strength: d.glow.strength, falloff: falloffIndex(d.glow.falloff), seen: state.edgesLit, ambient: ambientNow(), ...lighting() });
   L.amount = state.mesh?.amount ?? 1;
   L.mix = state.edges?.share() ?? 1;
 }
@@ -403,10 +432,9 @@ function layerNow(d) {
 const ambientRgb = () => { try { return canvas.environment?.colors?.background?.rgb ?? [1, 1, 1]; } catch { return [1, 1, 1]; } };
 const WHITE = Object.freeze([1, 1, 1]);
 /** layers B, C: the seen source's colours are lit already (no darkness on top); the map source's get the scene's ambient */
-const frameAmbient = (d, glow) => {
-  const seen = glow && state.edgesLit;
-  return { seen, ambient: seen ? WHITE : ambientRgb() };
-};
+/** what the edge colours are multiplied by: the scene's ambient (the map source), nothing (the seen source: lit already) */
+const ambientNow = () => (state.edgesLit ? WHITE : ambientRgb());
+const frameAmbient = (d, glow) => ({ seen: glow && state.edgesLit, ambient: ambientNow() });
 
 /**
  * Layer B for decision d: built on the first need (over the fog, under the interface), its look kept in step with layer A
@@ -457,6 +485,38 @@ function ensureBeyond(d, glow) {
   c.setLook({ base: state.shownHex, strength: glow ? d.glow.strength : 0, falloff: falloffIndex(d.glow.falloff), dither: true, ...frameAmbient(d, glow) });
   c.amount = glow ? (state.mesh?.amount ?? 1) : 0;
   c.mix = state.edges?.share() ?? 1;
+  canvasBorder(glow);
+}
+
+/**
+ * Foundry's interface outlines the canvas rectangle (scene + padding) with a 75 % black line (InterfaceCanvasGroup
+ * #drawOutline: "playable space vs buffer"). Over a black board it is invisible; between the glow in the padding (A) and the
+ * glow beyond (C) it is a dark band round the glow. While the glow runs that one line is not drawn (alpha 0); its own alpha
+ * comes back with the glow off. The map's own outline (the scene rectangle, 25 %) stays.
+ */
+function canvasBorder(hide) {
+  const dims = canvas.dimensions, R = dims?.rect;
+  let line = null;
+  try {
+    for (const g of canvas.interface?.children ?? []) {
+      if (!(g instanceof PIXI.Graphics)) continue;
+      const data = g.geometry?.graphicsData ?? [];
+      const hit = data.find((d) => d.shape instanceof PIXI.Rectangle && R && d.shape.x === R.x && d.shape.y === R.y && d.shape.width === R.width && d.shape.height === R.height && d.lineStyle?.width > 0);
+      if (hit) { line = { g, style: hit.lineStyle }; break; }
+    }
+  } catch { /* no board */ }
+  const held = state.border;
+  if (held && held.style !== line?.style) state.border = null;       // a new board: Foundry drew a new outline
+  if (!line) return;
+  if (hide && !state.border) {
+    state.border = { style: line.style, alpha: line.style.alpha };
+    line.style.alpha = 0;
+    line.g.geometry.invalidate();
+  } else if (!hide && state.border) {
+    line.style.alpha = state.border.alpha;
+    line.g.geometry.invalidate();
+    state.border = null;
+  }
 }
 
 /** obj right after anchor among host's children */
@@ -537,8 +597,8 @@ function frame() {
 
 /**
  * Brings the board to what the settings say: the colour (with a transition from what is shown), the glow mesh built, faded in
- * or out, layer B for a player. reason: "ready" (a new canvas), "setting", "flag", "preview", "video", "api", "live" (a live
- * re-read: the colour and the glow follow over smoothMs, nothing fades in or out).
+ * or out, layer B for a player. reason: "ready" (a new canvas, the map read in), "reread" (a fresh read of it in), "setting",
+ * "flag", "preview", "api", "live" (a live re-read: the colour and the glow follow over smoothMs, nothing fades in or out).
  */
 export function refresh(reason = "api") {
   if (!canvas?.ready || !canvas.scene) return;
@@ -585,7 +645,7 @@ export function refresh(reason = "api") {
     // a video map: read again once its frames run (the first frame may be black)
     if (t.entry?.video && reason === "ready") {
       clearTimeout(state.videoTimer);
-      state.videoTimer = setTimeout(() => { entryNow({ fresh: true }); refresh("video"); }, 1500);
+      state.videoTimer = setTimeout(() => entryNow({ fresh: true }), 1500);
     }
     if (!live) {
       liveTicking(d.live === "continuous" && glow, d.liveHz);
@@ -882,12 +942,16 @@ export async function colorsOf(scene = canvas?.scene, { glow = null, tone = null
   if (!scene) return null;
   const onBoard = scene.id === canvas?.scene?.id;
   let entry = null, src = "";
-  if (onBoard) { entry = entryNow(); src = canvas.level?.background?.src ?? ""; }
+  if (onBoard) {
+    src = canvas.level?.background?.src ?? "";
+    const mesh = background();
+    if (mesh && !mesh.destroyed) entry = await entryOfTextureAsync(mesh.texture, src);
+  }
   else {
     const level = scene.initialLevel ?? scene.firstLevel ?? null;
     src = level?.background?.src ?? "";
     if (src) {
-      try { entry = entryOfTexture(await foundry.canvas.loadTexture(src), src); } catch (e) { warnOnce("preview read", e); }
+      try { entry = await entryOfTextureAsync(await foundry.canvas.loadTexture(src), src); } catch (e) { warnOnce("preview read", e); }
     }
   }
   if (!entry) return { src, primary: null, secondary: null, average: null, edge: null };
@@ -918,7 +982,7 @@ function api() {
     version: 1,
     colorsOf,
     /** read the board's map again and redraw the colour / glow */
-    rebake() { const e = entryNow(); if (e) cache.delete(e.key); entryNow({ fresh: true }); refresh("api"); },
+    rebake() { entryNow({ fresh: true }); },
     /** GM: the world's mode ("off" | "primary" | "secondary" | "average" | "glow") */
     async setMode(mode) { if (!MODES.includes(mode)) throw new Error(`${MODULE_ID} | unknown mode ${mode}`); return game.settings.set(MODULE_ID, "mode", mode); },
     decision,
@@ -960,9 +1024,9 @@ Hooks.on("updateActor", (actor, changes) => { if ("ownership" in changes && !gam
 // layers B and C multiply by the scene's ambient themselves (layer A gets darkness from Foundry's lighting); every darkness step
 // the seen source: layers A and L follow the padding's illumination (A divides by it); its colours follow on the next copy
 Hooks.on("initializeCanvasEnvironment", () => {
-  const a = state.edgesLit ? WHITE : ambientRgb(), l = lighting();
+  const a = ambientNow(), l = lighting();
   for (const f of frames()) f.setLook({ ambient: a });
-  for (const m of [state.mesh, state.light]) if (m && !m.destroyed) m.setLook(l);
+  for (const m of [state.mesh, state.light]) if (m && !m.destroyed) m.setLook({ ambient: a, ...l });
 });
 // Foundry empties the illumination layer's lights on every lighting refresh and adds its sources back: mesh L too
 Hooks.on("lightingRefresh", () => {

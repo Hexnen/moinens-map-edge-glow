@@ -8,7 +8,9 @@ A Foundry VTT v14 module. The flat grey around a scene's map takes the map's own
 - **Edge glow**: the colours along the map's edges spill out into the padding and fade into the average colour. Near the
   map you see a trace of its edge, further out soft patches of colour. The glow is pinned to the scene and measured in
   grid squares, so it looks the same at every zoom. Presets: **Natural** (default), **Vivid**, **Subtle**. Every option
-  is also available under *More*.
+  is also available under *More*. By default the glow takes **what is seen** at the edge, lit: darkness, lights and their
+  colour and animation (a flickering torch, fire, a moving lamp), tiles, tokens, drawings and weather, like a TV backlight
+  (below).
 
 Everything runs on each client. Nothing is uploaded or written to the server, and every client computes the same colours.
 The GM can still fix a colour per scene by hand.
@@ -29,12 +31,13 @@ https://github.com/Hexnen/moinens-map-edge-glow/releases/latest/download/module.
 | Glow preset | world | Natural | Natural / Vivid / Subtle / Custom |
 | Transition (ms) | world | 600 | Colour change between scenes and after a setting change (instant with reduced motion) |
 | Show above the fog for players | world | on | Players on token-vision scenes see the colour or glow outside the map over the unexplored fog (see below) |
-| Live | world | On changes | Off (read once) / On changes / Continuous (video maps) |
-| Smoothing (ms) | world | 400 | How long a live change of the colours takes |
+| Glow source | world | What is seen | What is seen (lit) / The map picture (unlit, darkened with the scene) |
+| Live | world | On changes | The map picture as the source: Off (read once) / On changes / Continuous (video maps) |
+| Smoothing (ms) | world | 400 | How long a live change of the colours takes (a flicker, a moving light, a new tile) |
 | Glow and colour settings | world (GM window) | | Every glow option (depth, reach, blur, falloff, strength, saturation, lightness min / max, sides) and the toning of the flat colours, previewed live |
 | Show the map's colour | client | on | Off: this device shows Foundry's own colour |
 | Quality | client | High | Low: the flat average colour instead of the glow (no glow mesh) |
-| Continuous reads per second | client | 6 | 2 to 10: how often the continuous mode reads a playing video map |
+| Reads per second | client | 6 | 2 to 10: how often this device reads what is seen (or, with the map picture, a playing video map) |
 
 **Per scene:** the scene configuration has an *Edge glow* tab: mode and preset ("as in the module settings" by default), a
 fixed colour with an eyedropper (click it, then click the map: its colour there, toned like the flat colours; Esc cancels),
@@ -48,8 +51,9 @@ are kept on Save.
 - Flat modes set the colour in Foundry's `configureCanvasEnvironment` hook. Lighting and darkness work on it as on the
   default grey.
 - The edge glow bakes a small 512 x 3 edge texture (the map's perimeter; rows are blur levels) and draws one mesh around
-  the map, only as wide as the glow reaches. The mesh sits under the map in the primary group, so lighting, darkness, fog
-  of war and weather treat it like the background. It is a sibling of the map, so filters on the map (e.g. a parallax
+  the map over the whole padding (past the glow's reach it shows the background colour, so the glow has no outer edge;
+  linear and exponential falloffs end flat). The mesh sits under the map in the primary group, so fog of war treats it
+  like the background. It is a sibling of the map, so filters on the map (e.g. a parallax
   filter) do not wrap it.
 - **Scenes with little or no padding:** Foundry draws the board only inside the scene and its padding; past that it just
   clears the screen. The view still goes there when zoomed out or panned to an edge (Foundry lets it go 40 % of a screen
@@ -57,6 +61,34 @@ are kept on Save.
   where the padding ends, and on a scene with no padding at all the glow shows wherever the view reaches past the map. It
   follows the scene's darkness, and players with fog of war see it only where they would see the padding (see below).
   Cost: about 0.02 ms of GPU a frame zoomed out (0.05 ms at 2x pixel density), nothing when the view stays on the map.
+
+### What is seen (the default glow source)
+
+- Once every 1/6 s (*Reads per second*), in the middle of a frame, right after the fog and before the interface, the frame
+  is copied at half size on the GPU (one framebuffer blit). The copy holds the map as this client sees it: its picture,
+  tiles, tokens, drawings and weather, lit by Foundry (darkness, light colour, coloration, animation) and covered by this
+  client's fog. The grid, token borders, names, rulers and controls are drawn after it, so they never colour the glow.
+- The copy is box-filtered down to 256 px and read back **asynchronously** (behind a fence, a frame or two later: no
+  stall on the main thread); the edge bands are cut from it on the CPU (about 1.7 ms a read). Changes fade over
+  *Smoothing*, so a flickering torch makes the glow breathe instead of flash.
+- **Vision:** a player's glow only uses what that player sees. Each edge segment is tested against the player's vision
+  (`canvas.visibility.testVisibility`); a segment not seen keeps its last seen colour for a moment, then fades over ~4 s
+  into the map picture's own colours under the scene's darkness. A light behind a wall, or a lamp carried by a token the
+  player cannot see, never colours that player's glow. The GM sees every edge as the GM's view shows it.
+- Only the part of the map's edge on screen is read; the edges off screen keep their last colours (and fade to the map
+  picture's colours the same way).
+- The glow in the padding (layer A, under the map in the primary group) goes through Foundry's lighting and the primary
+  group's ambience filter, which would darken an already lit colour a second time. A light mesh in Foundry's
+  illumination layer raises the padding's illumination to what the glow needs, and the glow undoes the ambience filter,
+  so the padding, the glow past the padding (layer C) and the glow over the fog (layer B) show the same colour, at every
+  darkness: no band where they meet. Foundry's own lights that reach into the padding still light it.
+- Foundry outlines the canvas rectangle (scene + padding) with a dark line; while the glow runs that line is not drawn
+  (the glow would show it as a dark band). The map's own outline stays. It comes back with the glow off.
+- Measured cost (1600 x 900, RTX 3070 Ti, ANGLE D3D11): the copy 0.013 ms GPU (0.034 ms at 2x pixel density) on a read
+  frame only, the reduction about 0.1 ms GPU, 1.7 ms CPU after the read, nothing on other frames; layer A 0.07 ms
+  (0.16 ms at 2x), the light mesh 0.003 ms, layer C 0.016 ms (0.05 ms at 2x) a frame.
+- *The map picture* as the source works as before: the map picture and its tiles, unlit, multiplied by the scene's
+  darkness.
 
 ### Players and fog of war
 
@@ -86,7 +118,8 @@ outside the map only**:
   changes only.
 - Every live change fades over *Smoothing*. One read costs a small draw on the GPU (at most 1024 px), a read back of 256
   px and the analysis on the CPU; per frame nothing runs except while a change fades (one value a frame).
-- Darkness changes need no read: layer A is darkened by Foundry's lighting, layer B multiplies by the scene's ambient.
+- Darkness changes need no read: every layer multiplies the map picture's colours by the scene's ambient. (With *What is
+  seen* the reads follow the darkness themselves.)
 
 ## API
 
