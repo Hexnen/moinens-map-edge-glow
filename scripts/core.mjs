@@ -1,0 +1,174 @@
+// Pure rules of the module (no Foundry, no PIXI): modes, glow presets and option ranges, cleaning of settings and scene
+// flags, the merge world -> scene -> client, the flat colours picked from a map's analysis, and the falloff curves (the
+// JS twin of the shader's, for tests and the preview).
+import { toOklab, toOklch, fromOklab, fromOklch, hex, parseHex, tone, TONE } from "./shared/color/index.mjs";
+
+export const MODULE_ID = "moinens-map-edge-glow";
+
+/** off = Foundry's own colour; primary / secondary / average = one flat colour; glow = the edge glow (layer under the fog) */
+export const MODES = Object.freeze(["off", "primary", "secondary", "average", "glow"]);
+export const FLAT_MODES = Object.freeze(["primary", "secondary", "average"]);
+export const PRESETS = Object.freeze(["natural", "vivid", "subtle", "custom"]);
+export const FALLOFFS = Object.freeze(["linear", "smooth", "exp"]);
+export const SIDES = Object.freeze(["continuous", "separate"]);
+export const QUALITIES = Object.freeze(["high", "low"]);
+
+/**
+ * The glow's options: [min, max, step, default]. depth = share of the map's shorter side sampled inward; reach = how far the
+ * glow shines, in grid squares; blur = smoothing along the edge (grows with distance); strength = how much of the edge colour
+ * reaches the padding at the map's edge; saturation = chroma gain before the cap; lMin / lMax = OKLab lightness bounds.
+ */
+export const GLOW_RANGES = Object.freeze({
+  depth: [0.01, 0.25, 0.01, 0.06],
+  reach: [0.5, 20, 0.5, 4],
+  blur: [0, 1, 0.05, 0.6],
+  strength: [0, 1, 0.05, 0.7],
+  saturation: [0, 2, 0.05, 1.1],
+  lMax: [0.1, 0.8, 0.01, 0.4],
+  lMin: [0, 0.3, 0.01, 0.06]
+});
+
+/** The presets (Philips' Natural / Vivid and a quiet one). natural is the default. */
+export const PRESET_VALUES = Object.freeze({
+  natural: Object.freeze({ depth: 0.06, reach: 4, blur: 0.6, falloff: "smooth", strength: 0.7, saturation: 1.1, lMax: 0.4, lMin: 0.06, sides: "continuous" }),
+  vivid: Object.freeze({ depth: 0.05, reach: 6, blur: 0.45, falloff: "smooth", strength: 0.9, saturation: 1.5, lMax: 0.52, lMin: 0.08, sides: "continuous" }),
+  subtle: Object.freeze({ depth: 0.08, reach: 3, blur: 0.75, falloff: "exp", strength: 0.45, saturation: 0.85, lMax: 0.3, lMin: 0.05, sides: "continuous" })
+});
+
+/** Flat modes' toning (plan §3.1): lightness clamped to [lMin, lMax], chroma × sat (cap TONE.chroma). */
+export const TONE_RANGES = Object.freeze({
+  lMin: [0, 0.5, 0.01, TONE.lMin],
+  lMax: [0.05, 0.8, 0.01, TONE.lMax],
+  sat: [0, 2, 0.05, TONE.sat]
+});
+
+export const TRANSITION_RANGE = Object.freeze([0, 3000, 50, 600]);
+
+const num = (v, [min, max, , def]) => {
+  const n = typeof v === "string" && v.trim() === "" ? NaN : Number(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
+};
+const pick = (v, list, def) => (list.includes(v) ? v : def);
+
+/** Custom glow options cleaned (missing / bad values = the natural preset's). */
+export function cleanGlow(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const out = {};
+  for (const k of Object.keys(GLOW_RANGES)) out[k] = num(r[k], [GLOW_RANGES[k][0], GLOW_RANGES[k][1], 0, PRESET_VALUES.natural[k]]);
+  if (out.lMin > out.lMax) out.lMin = out.lMax;
+  out.falloff = pick(r.falloff, FALLOFFS, PRESET_VALUES.natural.falloff);
+  out.sides = pick(r.sides, SIDES, PRESET_VALUES.natural.sides);
+  return out;
+}
+
+/** The flat toning cleaned (lMin <= lMax). */
+export function cleanTone(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const out = { lMin: num(r.lMin, TONE_RANGES.lMin), lMax: num(r.lMax, TONE_RANGES.lMax), sat: num(r.sat, TONE_RANGES.sat) };
+  if (out.lMin > out.lMax) out.lMin = out.lMax;
+  return out;
+}
+
+/** "#rrggbb" or "" */
+export function cleanHex(v) {
+  if (typeof v !== "string") return "";
+  const s = v.trim().toLowerCase();
+  return /^#[0-9a-f]{6}$/.test(s) ? s : "";
+}
+
+/**
+ * A scene's flag cleaned: {mode: "" (= the world's) | a mode, preset: "" | a preset, color: "" | "#rrggbb" (a colour the GM
+ * fixed for this scene: the flat colour, and the glow's background colour)}.
+ */
+export function cleanFlag(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  return { mode: pick(r.mode, MODES, ""), preset: pick(r.preset, PRESETS, ""), color: cleanHex(r.color) };
+}
+
+/** The glow options of a preset ("custom" = the world's custom values). */
+export function glowOf(preset, custom) {
+  return preset in PRESET_VALUES ? { ...PRESET_VALUES[preset] } : cleanGlow(custom);
+}
+
+/**
+ * What this client shows on a scene. world {mode, preset, glow, tone, transitionMs}, flag (cleanFlag), client {enabled,
+ * quality}. -> {mode, preset, glow, tone, color, transitionMs, fellBack}. A client switched off shows Foundry's colour; a
+ * low-quality client shows the glow's flat fallback (average: no mesh, no per-frame cost).
+ */
+export function resolve({ world = {}, flag = null, client = {} } = {}) {
+  const f = cleanFlag(flag);
+  let mode = f.mode || pick(world.mode, MODES, "glow");
+  const preset = f.preset || pick(world.preset, PRESETS, "natural");
+  let fellBack = false;
+  if (client.enabled === false) mode = "off";
+  else if (mode === "glow" && client.quality === "low") { mode = "average"; fellBack = true; }
+  return {
+    mode, preset, fellBack,
+    glow: glowOf(preset, world.glow),
+    tone: cleanTone(world.tone),
+    color: f.color,
+    transitionMs: num(world.transitionMs, TRANSITION_RANGE)
+  };
+}
+
+/** A flat colour that is the map's own, darkened for a background: OKLab -> toned OKLab */
+const toned = (lab, t) => tone(lab, { lMin: t.lMin, lMax: t.lMax, sat: t.sat });
+
+/**
+ * dark map with no colour (plan §3.2): mean L under this and nothing with chroma over DARK_CHROMA -> a dark grey. (The plan
+ * said L 0.12, but OKLab L 0.12 is an sRGB byte of ~5: such a map never occurs; 0.2 is a byte of ~25, a dark dungeon.)
+ */
+export const DARK_L = 0.2, DARK_CHROMA = 0.03;
+
+/**
+ * The flat colours of an analysis (analyse.mjs): {palette: [{lab}], mean: {lab}} -> {primary, secondary, average}: each
+ * {lab (toned OKLab), hex}. primary = the telling colour, secondary = the next one far enough from it (else the primary
+ * 0.08 darker), average = the mean light. A dark map without colour gives a dark grey in its own hue at lMin for all three.
+ * null when the analysis holds nothing.
+ */
+export function flatColors(an, toneOpts = {}) {
+  const t = cleanTone(toneOpts);
+  const mean = an?.mean?.lab;
+  if (!mean) return null;
+  const pal = (an.palette ?? []).filter((c) => Array.isArray(c?.lab));
+  const out = (lab) => ({ lab, hex: hex(fromOklab(lab)) });
+  const maxChroma = Math.max(0, ...pal.map((c) => toOklch(c.lab)[1]));
+  if (mean[0] < DARK_L && maxChroma <= DARK_CHROMA) {
+    const g = out(toned(mean, { ...t, lMax: t.lMin }));
+    return { primary: g, secondary: g, average: g, dark: true };
+  }
+  const p = toned(pal[0]?.lab ?? mean, t);
+  let s;
+  if (pal[1]) s = toned(pal[1].lab, t);
+  else { const [L, C, h] = toOklch(p); s = fromOklch([Math.max(0.02, L - 0.08), C, h]); }
+  return { primary: out(p), secondary: out(s), average: out(toned(mean, t)), dark: false };
+}
+
+/** The flat colour a mode shows ("#rrggbb"), the scene's fixed colour first; "" = leave Foundry's. */
+export function flatHexFor(mode, colors, fixed = "") {
+  if (mode === "off") return "";
+  if (fixed) return fixed;
+  if (!colors) return "";
+  const key = mode === "glow" ? "average" : mode;
+  return colors[key]?.hex ?? "";
+}
+
+/** OKLab of a "#rrggbb" */
+export const labOfHex = (h) => toOklab(parseHex(h));
+
+/**
+ * The glow's falloff (1 at the map's edge, 0 at the reach): the same curves as the shader. t = distance / reach.
+ * linear 1 - t, smooth 1 - smoothstep(t), exp (e^-3t - e^-3) / (1 - e^-3).
+ */
+export function falloff(t, kind = "smooth") {
+  const x = Math.min(1, Math.max(0, t));
+  if (kind === "linear") return 1 - x;
+  if (kind === "exp") { const e3 = Math.exp(-3); return (Math.exp(-3 * x) - e3) / (1 - e3); }
+  return 1 - x * x * (3 - 2 * x);
+}
+
+/** The FALLOFFS index the shader takes (uniform) */
+export const falloffIndex = (kind) => Math.max(0, FALLOFFS.indexOf(kind));
+
+/** Ease of the colour transition (smoothstep) */
+export const ease = (t) => { const x = Math.min(1, Math.max(0, t)); return x * x * (3 - 2 * x); };

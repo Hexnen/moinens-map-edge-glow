@@ -1,0 +1,17 @@
+/* Moinen's Map Edge Glow: the scene configuration tab and the glow settings window */
+.mmeg-scene .mmeg-swatches { display: flex; gap: 6px; flex-wrap: wrap; }
+.mmeg-scene .mmeg-swatch {
+  flex: 1 1 0; min-width: 120px; display: flex; align-items: center; gap: 6px; padding: 4px 6px; height: auto;
+  justify-content: flex-start;
+}
+.mmeg-scene .mmeg-chip {
+  width: 22px; height: 22px; border-radius: 4px; flex: none;
+  border: 1px solid var(--color-border, rgba(0, 0, 0, 0.4)); background: transparent;
+}
+.mmeg-scene .mmeg-name { flex: 1; text-align: left; }
+.mmeg-scene .mmeg-hex { font-size: var(--font-size-11, 11px); opacity: 0.8; }
+.mmeg-scene .mmeg-strip {
+  width: 100%; height: 24px; margin-top: 6px; border-radius: 4px; display: block;
+  border: 1px solid var(--color-border, rgba(0, 0, 0, 0.4));
+}
+.mmeg-config .mmeg-more > summary { cursor: pointer; margin: 4px 0 8px; }

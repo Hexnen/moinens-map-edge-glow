@@ -1,0 +1,45 @@
+<div class="mmeg-config">
+  <p class="hint">{{localize "MMEG.Config.Intro"}}</p>
+  <fieldset>
+    <legend>{{localize "MMEG.Config.GlowLegend"}}</legend>
+    <div class="form-group">
+      <label>{{localize "MMEG.Settings.Preset.Name"}}</label>
+      <div class="form-fields">
+        <select name="preset">
+          {{#each presets}}<option value="{{this.value}}"{{#if this.selected}} selected{{/if}}>{{this.label}}</option>{{/each}}
+        </select>
+      </div>
+      <p class="hint">{{localize "MMEG.Config.PresetHint"}}</p>
+    </div>
+    <details class="mmeg-more"{{#if custom}} open{{/if}}>
+      <summary>{{localize "MMEG.Config.More"}}</summary>
+      {{#each ranges}}
+      <div class="form-group">
+        <label>{{this.label}}</label>
+        <div class="form-fields"><range-picker name="glow.{{this.key}}" min="{{this.min}}" max="{{this.max}}" step="{{this.step}}" value="{{this.value}}"></range-picker></div>
+        <p class="hint">{{this.hint}}</p>
+      </div>
+      {{/each}}
+      <div class="form-group">
+        <label>{{localize "MMEG.Glow.falloff"}}</label>
+        <div class="form-fields"><select name="glow.falloff">{{#each falloffs}}<option value="{{this.value}}"{{#if this.selected}} selected{{/if}}>{{this.label}}</option>{{/each}}</select></div>
+        <p class="hint">{{localize "MMEG.Glow.falloffHint"}}</p>
+      </div>
+      <div class="form-group">
+        <label>{{localize "MMEG.Glow.sides"}}</label>
+        <div class="form-fields"><select name="glow.sides">{{#each sides}}<option value="{{this.value}}"{{#if this.selected}} selected{{/if}}>{{this.label}}</option>{{/each}}</select></div>
+        <p class="hint">{{localize "MMEG.Glow.sidesHint"}}</p>
+      </div>
+    </details>
+  </fieldset>
+  <fieldset>
+    <legend>{{localize "MMEG.Config.ToneLegend"}}</legend>
+    <p class="hint">{{localize "MMEG.Config.ToneHint"}}</p>
+    {{#each tones}}
+    <div class="form-group">
+      <label>{{this.label}}</label>
+      <div class="form-fields"><range-picker name="tone.{{this.key}}" min="{{this.min}}" max="{{this.max}}" step="{{this.step}}" value="{{this.value}}"></range-picker></div>
+    </div>
+    {{/each}}
+  </fieldset>
+</div>
