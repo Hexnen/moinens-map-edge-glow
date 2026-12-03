@@ -7,8 +7,11 @@
 //   hasVideo(list)           does a texture of the list play a video (the continuous mode reads only then)
 //   class MapSource          render({rect, background, tiles, damage}) -> RenderTexture | null; destroy()
 
-/** the picture's longer side: a quarter of the map picture's (so the reader's box chain averages it), 256..1024 px */
-export const sourceSide = (picturePx) => Math.max(256, Math.min(1024, Math.ceil((picturePx || 0) / 4)));
+/**
+ * the picture's longer side: a quarter of the map picture's, 256..512 px (the reader's box chain then averages it down to the
+ * read; map pictures and tiles carry mipmaps, so drawing them smaller is itself an average)
+ */
+export const sourceSide = (picturePx) => Math.max(256, Math.min(512, Math.ceil((picturePx || 0) / 4)));
 
 const isVideoTex = (tex) => tex?.baseTexture?.resource?.source instanceof HTMLVideoElement;
 

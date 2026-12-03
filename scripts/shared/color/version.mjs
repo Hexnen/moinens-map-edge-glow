@@ -1,2 +1,2 @@
 // moinen-color library version. Bump it (semver) whenever the runtime behaviour changes (a copy's MANIFEST.json names it).
-export const VERSION = "1.1.0";
+export const VERSION = "1.2.0";

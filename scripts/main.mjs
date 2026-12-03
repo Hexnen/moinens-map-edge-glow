@@ -15,18 +15,19 @@ import { MODULE_ID, MODES, PRESETS, QUALITIES, LIVE, TRANSITION_RANGE, LIVE_HZ_R
 import { analyse, edgesOf, bakeEdge } from "./analyse.mjs";
 import { GlowMesh, EdgeTextures } from "./glow-mesh.mjs";
 import { MapSource, sourceSide, tilesOver, damageLayer, hasVideo } from "./source.mjs";
-import { readTexture, forgetTexture, disposeReader, mixOklab, fromOklab, hex, deltaE, sampleAt, VERSION as COLOR_VERSION } from "./shared/color/index.mjs";
+import { readTexture, readTextureAsync, forgetTexture, disposeReader, mixOklab, fromOklab, hex, deltaE, sampleAt, VERSION as COLOR_VERSION } from "./shared/color/index.mjs";
 import { registerSceneConfig } from "./scene-config.mjs";
 import { GlowConfig } from "./glow-config.mjs";
 
 const READ_SIDE = 256;            // the map is read at most 256 px on its longer side
+const LIVE_SIDE = 128;            // live reads: 128 px (the analysis of 256 px cost ~4.7 ms, of 128 px ~1.2 ms)
 const CACHE_MAX = 12;             // analyses kept (per map picture)
 const OVER_FADE_MS = 300;         // layer B fading in / out (a player's token walking into / out of the padding)
 const SETTLE_MS = 3000;           // moinen-maps' damage plays an entry: read once more when it has settled
 
 /** analyses per map: key -> {pix, an, edges: Map(depth -> edges), bakes: Map(key -> Uint8Array), video} (LRU) */
 const cache = new Map();
-const stats = { analyses: 0, analyseMs: [], bakes: 0, bakeMs: [], meshes: 0, meshesDestroyed: 0, overs: 0, oversDestroyed: 0, transitions: 0, conflicts: 0, liveReads: 0, liveMs: [], liveSkipped: 0 };
+const stats = { analyses: 0, analyseMs: [], bakes: 0, bakeMs: [], meshes: 0, meshesDestroyed: 0, overs: 0, oversDestroyed: 0, transitions: 0, conflicts: 0, liveReads: 0, liveMs: [], liveAsyncMs: [], liveSkipped: 0 };
 const pushMs = (arr, ms) => { arr.push(+ms.toFixed(2)); if (arr.length > 50) arr.shift(); };
 
 const state = {
@@ -503,7 +504,7 @@ function scheduleRead(why = "event") {
 function liveRead(kind = "event") {
   const L = state.live;
   L.last = performance.now();
-  if (!canvas?.ready) return;
+  if (!canvas?.ready || L.busy) return;
   try {
     const d = decision();
     if (d.live === "off" || d.mode === "off") return;
@@ -521,23 +522,32 @@ function liveRead(kind = "event") {
     state.source ??= new MapSource();
     const tex = bg.texture, picPx = Math.max(tex.width, tex.height) * (tex.baseTexture.resolution || 1);
     const rt = state.source.render({ rect, side: sourceSide(picPx), background: bg, tiles, damage });
-    const pix = rt ? readTexture(rt, { maxSide: READ_SIDE, cache: false }) : null;
-    if (!pix) return;
-    const prev = state.liveEntry, meanOnly = kind === "tick" && !!prev;
-    const an = analyse(pix, { palette: !meanOnly });
-    if (meanOnly) an.palette = prev.an.palette;
-    state.liveEntry = { key: "live", pix, an, edges: new Map(), bakes: new Map(), video };
-    stats.liveReads++;
+    if (!rt) return;
+    // the reduction is drawn now; the bytes come a frame or two later (no GPU round trip on this frame)
+    L.busy = true;
+    const read = readTextureAsync(rt, { maxSide: LIVE_SIDE });
     pushMs(stats.liveMs, performance.now() - t0);
-    refresh("live");
-  } catch (e) { warnOnce("live", e); }
+    read.then((pix) => {
+      if (state.live !== L) return;          // the board went meanwhile
+      L.busy = false;
+      if (!pix || !canvas.ready) return;
+      const t1 = performance.now();
+      const prev = state.liveEntry, meanOnly = kind === "tick" && !!prev;
+      const an = analyse(pix, { palette: !meanOnly });
+      if (meanOnly) an.palette = prev.an.palette;
+      state.liveEntry = { key: "live", pix, an, edges: new Map(), bakes: new Map(), video };
+      stats.liveReads++;
+      refresh("live");
+      pushMs(stats.liveAsyncMs, performance.now() - t1);
+    }, (e) => { if (state.live === L) L.busy = false; warnOnce("live read", e); });
+  } catch (e) { L.busy = false; warnOnce("live", e); }
 }
 
 function liveTick() {
   const L = state.live, now = performance.now();
   if (now < L.nextTick) return;
   L.nextTick = now + 1000 / L.hz;
-  if (L.pendingAt === null) liveRead("tick");
+  if (L.pendingAt === null && !L.busy) liveRead("tick");
 }
 
 /** the continuous mode's ticker (after the frame's render) on / off */

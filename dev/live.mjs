@@ -13,6 +13,9 @@
 //   await G.leak({n})                   n scene switches + setting changes: PIXI texture caches and GL objects before / after
 //   G.longTasks()                       start a Long Tasks observer; G.longTasks(true) -> the list and stop
 //   await G.rec(name, ms, moves)        webm via moinen-maps dev/weather-rec.mjs rec() (camera moves via canvas.animatePan)
+//   await G.recReal(name, ms, steps)    webm in REAL time (our fades run on performance.now): the canvas captured at 30 fps,
+//                                       steps [[atMs, async fn]] run meanwhile; uploaded to the lane's Data/mmeg-rec (a player
+//                                       needs the upload permission)
 const ID = "moinens-map-edge-glow";
 const API = () => game.modules.get(ID).api;
 const tick_ = () => new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); });
@@ -84,8 +87,9 @@ export async function liveCost({ n = 20 } = {}) {
     ms.push(performance.now() - t0);
     await wait(200);
   }
-  const lt = longTasks(true);
-  return { reads: st.liveReads - before, med: r3(q(ms, 0.5)), p95: r3(q(ms, 0.95)), max: r3(Math.max(0, ...ms)), longTasks: lt };
+  const lt = longTasks(true), a = st.liveAsyncMs.slice(-n);
+  return { reads: st.liveReads - before, call: { med: r3(q(ms, 0.5)), p95: r3(q(ms, 0.95)), max: r3(Math.max(0, ...ms)) },
+    taken: { med: r3(q(a, 0.5)), p95: r3(q(a, 0.95)), max: r3(Math.max(0, ...a)) }, longTasks: lt };
 }
 
 export async function frame(o = {}) {
@@ -162,4 +166,41 @@ export function longTasks(stop = false) {
 export async function rec(name, ms, moves = []) {
   const R = await import("/modules/moinen-maps/dev/weather-rec.mjs");
   return R.rec(name, ms, { during: moves.map(([at, p]) => [at, () => canvas.animatePan(p)]) });
+}
+
+/** a real-time recording of the canvas (MediaRecorder at 30 fps), uploaded to Data/mmeg-rec/<name>.webm -> {bytes, path} */
+/**
+ * a real-time recording of the canvas, uploaded to Data/mmeg-rec/<name>.webm -> {bytes, path, frames}. The frames are stepped
+ * here (ticker stopped, one update + capture every 1/30 s of real time), so a hidden pane (throttled animation frames) still
+ * records every frame on time; steps [[atMs, async fn]] run between frames.
+ */
+export async function recReal(name, ms, steps = [], { fps = 30 } = {}) {
+  const V = canvas.app.view, C = Object.assign(document.createElement("canvas"), { width: V.width, height: V.height });
+  const g2 = C.getContext("2d"), st = C.captureStream(0), track = st.getVideoTracks()[0];
+  const rc = new MediaRecorder(st, { mimeType: "video/webm;codecs=vp9", videoBitsPerSecond: 8e6 }), parts = [];
+  rc.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
+  const T = canvas.app.ticker, was = T.started;
+  const todo = [...steps].sort((x, y) => x[0] - y[0]);
+  let frames = 0;
+  T.stop();
+  rc.start(500);
+  try {
+    const t0 = performance.now();
+    let next = t0;
+    while (performance.now() - t0 < ms) {
+      while (todo.length && performance.now() - t0 >= todo[0][0]) { const [, fn] = todo.shift(); try { await fn(); } catch (e) { console.warn("recReal step", e); } }
+      T.update(performance.now());
+      g2.drawImage(V, 0, 0);
+      track.requestFrame();
+      frames++;
+      next += 1000 / fps;
+      while (performance.now() < next) await tick_();
+    }
+  } finally { if (was) T.start(); }
+  await new Promise((r) => { rc.onstop = r; rc.stop(); });
+  const blob = new Blob(parts, { type: "video/webm" });
+  const FP = foundry.applications.apps.FilePicker.implementation;
+  try { await FP.createDirectory("data", "mmeg-rec"); } catch { /* there */ }
+  await FP.upload("data", "mmeg-rec", new File([blob], `${name}.webm`, { type: "video/webm" }), {}, { notify: false });
+  return { bytes: blob.size, path: `mmeg-rec/${name}.webm`, frames };
 }

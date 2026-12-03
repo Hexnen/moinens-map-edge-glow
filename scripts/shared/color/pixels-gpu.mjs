@@ -7,6 +7,10 @@
 //   readSize(w, h, maxSide)                 -> {w, h}: the read size (aspect kept, the longer side <= maxSide, never upscaled)
 //   readTaps(srcPx, dstPx)                  -> {n, step}: bilinear taps per axis and their spacing in source texels
 //   readTexture(texture, {maxSide, renderer, frame, cache}) -> {data, w, h} (Uint8Array RGBA, row 0 = top) or null
+//   readTextureAsync(texture, {maxSide, renderer, frame}) -> Promise of the same: the same reduction, then the read back
+//                                           through a pixel buffer and a fence (WebGL2), picked up a frame or two later, so the
+//                                           page never waits for the GPU (a synchronous read back costs ~5 ms of round trip
+//                                           in Chrome); without WebGL2 fences it is readTexture (no cache)
 //   forgetTexture(texture)                  drop a cached read (a video frame moved on, the picture was replaced)
 //   disposeReader()                         free the reader's shader and quad (a module tearing down for good)
 
@@ -75,22 +79,23 @@ function readerOf() {
   return reader;
 }
 
-/**
- * A texture's pixels, box-filtered on the GPU to at most maxSide on the longer side. `frame` ({x, y, width, height} in the
- * texture's px) reads a part; default the texture's own frame. Cached per baseTexture (cache: false for a video frame).
- * renderer: default the board's (canvas.app.renderer). -> {data: Uint8Array RGBA unpremultiplied, w, h}, null when the
- * texture is not ready or no renderer is around.
- */
-export function readTexture(texture, { maxSide = READ.maxSide, renderer = null, frame = null, cache = true } = {}) {
+/** what a read is asked: {P, r (renderer), bt, f (frame), key} or null when there is nothing to read */
+function ask(texture, maxSide, renderer, frame) {
   const P = globalThis.PIXI;
   const r = renderer ?? globalThis.canvas?.app?.renderer;
   const bt = texture?.baseTexture;
   if (!P || !r || !bt || !bt.valid || texture === P.Texture.EMPTY) return null;
   const f = frame ?? texture.frame;
   if (!(f?.width > 0 && f?.height > 0)) return null;
-  const key = `${maxSide}|${f.x},${f.y},${f.width},${f.height}`;
-  const hit = cache ? CACHE.get(bt)?.get(key) : null;
-  if (hit) return hit;
+  return { P, r, bt, f, key: `${maxSide}|${f.x},${f.y},${f.width},${f.height}` };
+}
+
+/**
+ * The reduction chain (see the header): draws `texture` (part f) down to at most maxSide into small RenderTextures and hands
+ * the last one to take(rt, w, h) (its result is returned); every other target is freed; the last one too unless take returns
+ * keep: true in {keep, value}.
+ */
+function reduce({ P, r, bt, f }, texture, maxSide, take) {
   const res = bt.resolution || 1;
   const { w, h } = readSize(f.width * res, f.height * res, maxSide);
   const { mesh, shader } = readerOf();
@@ -115,19 +120,109 @@ export function readTexture(texture, { maxSide = READ.maxSide, renderer = null, 
       const rt = P.RenderTexture.create({ width: nw, height: nh });
       temps.push(rt);
       r.render(mesh, { renderTexture: rt, clear: true });
-      if (last) { out = { data: r.extract.pixels(rt), w, h }; break; }
+      if (last) {
+        const t = take(rt, w, h);
+        if (t?.keep) temps.pop();
+        out = t?.value ?? null;
+        break;
+      }
       src = rt; sf = rt.frame; sw = nw; sh = nh;
     }
   } finally {
     u.uSampler = P.Texture.EMPTY;   // hold no reference to the read picture
     for (const rt of temps) rt.destroy(true);
   }
+  return out;
+}
+
+/**
+ * A texture's pixels, box-filtered on the GPU to at most maxSide on the longer side. `frame` ({x, y, width, height} in the
+ * texture's px) reads a part; default the texture's own frame. Cached per baseTexture (cache: false for a video frame).
+ * renderer: default the board's (canvas.app.renderer). -> {data: Uint8Array RGBA unpremultiplied, w, h}, null when the
+ * texture is not ready or no renderer is around.
+ */
+export function readTexture(texture, { maxSide = READ.maxSide, renderer = null, frame = null, cache = true } = {}) {
+  const a = ask(texture, maxSide, renderer, frame);
+  if (!a) return null;
+  const { r, bt, key } = a;
+  const hit = cache ? CACHE.get(bt)?.get(key) : null;
+  if (hit) return hit;
+  const out = reduce(a, texture, maxSide, (rt, w, h) => ({ value: { data: r.extract.pixels(rt), w, h } }));
   if (cache) {
     let m = CACHE.get(bt);
     if (!m) CACHE.set(bt, (m = new Map()));
     m.set(key, out);
   }
   return out;
+}
+
+/** RGBA bytes read straight from the GPU (premultiplied) -> unpremultiplied, in place (as PIXI's extract does) */
+export function unpremultiply(data) {
+  for (let i = 0; i < data.length; i += 4) {
+    const a = data[i + 3];
+    if (a === 0 || a === 255) continue;
+    const k = 255 / a;
+    data[i] = Math.min(255, Math.round(data[i] * k));
+    data[i + 1] = Math.min(255, Math.round(data[i + 1] * k));
+    data[i + 2] = Math.min(255, Math.round(data[i + 2] * k));
+  }
+  return data;
+}
+
+/**
+ * the next look at a fence: a short timer, not an animation frame (a fence is not tied to drawing, and a page whose frames are
+ * throttled - a hidden pane - must still finish its reads)
+ */
+const later = (fn) => setTimeout(fn, 8);
+
+/**
+ * readTexture without waiting for the GPU: the reduction is drawn now, its last target is read into a pixel buffer behind a
+ * fence, and the bytes are taken when the fence has passed (usually the next frame). Never cached (it is for pictures that
+ * change: a video, the map with its tiles). The texture may change or go meanwhile: the pixels are those of the moment of the
+ * call. -> Promise<{data, w, h} | null> (null: nothing to read, the context lost). Without WebGL2 fences: readTexture.
+ */
+export function readTextureAsync(texture, { maxSide = READ.maxSide, renderer = null, frame = null } = {}) {
+  const a = ask(texture, maxSide, renderer, frame);
+  if (!a) return Promise.resolve(null);
+  const gl = a.r.gl;
+  if (!gl || typeof gl.fenceSync !== "function" || typeof gl.getBufferSubData !== "function" || gl.PIXEL_PACK_BUFFER === undefined) {
+    return Promise.resolve(readTexture(texture, { maxSide, renderer: a.r, frame, cache: false }));
+  }
+  let job = null;
+  try {
+    job = reduce(a, texture, maxSide, (rt, w, h) => {
+      a.r.renderTexture.bind(rt);
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, w * h * 4, gl.STREAM_READ);
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      return { keep: true, value: { rt, buf, sync, w, h } };
+    });
+  } catch (e) { return Promise.reject(e); }
+  if (!job) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const done = (value) => {
+      try { gl.deleteSync(job.sync); gl.deleteBuffer(job.buf); job.rt.destroy(true); } catch { /* gone with the context */ }
+      resolve(value);
+    };
+    const look = () => {
+      try {
+        if (gl.isContextLost?.()) return done(null);
+        const st = gl.clientWaitSync(job.sync, 0, 0);
+        if (st === gl.TIMEOUT_EXPIRED) return later(look);
+        if (st === gl.WAIT_FAILED) return done(null);
+        const data = new Uint8Array(job.w * job.h * 4);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, job.buf);
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, data);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        done({ data: unpremultiply(data), w: job.w, h: job.h });
+      } catch (e) { console.warn("moinen-color | readTextureAsync", e); done(null); }
+    };
+    later(look);
+  });
 }
 
 /** Forget the cached reads of a texture (all sizes and frames). */
