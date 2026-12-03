@@ -34,7 +34,7 @@ for (let y = 0; y < IH; y++) for (let x = 0; x < IW; x++) {
     img.set([map[i], map[i + 1], map[i + 2]], o); continue;
   }
   const { d, s } = perimeterPos(x + 0.5, y + 0.5, rect, rho), t = d / reach;
-  const e = tex(s / P, (Math.min(1, t) * 2 + 0.5) / 3), k = glow.strength * falloff(t, glow.falloff);
+  const e = tex(s / P, (Math.sqrt(Math.min(1, t)) * 2 + 0.5) / 3), k = glow.strength * falloff(t, glow.falloff);
   for (let c = 0; c < 3; c++) img[o + c] = Math.round(255 * Math.pow(Math.pow(bRGB[c], 2.2) * (1 - k) + Math.pow(e[c], 2.2) * k, 1 / 2.2));
 }
 // PNG

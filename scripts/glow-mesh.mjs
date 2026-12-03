@@ -63,7 +63,8 @@ void main() {
   }
   float t = d / uReach;
   // rows: 0 near (a trace of the map), 1 middle, 2 far (soft patches); bilinear between row centres blends the levels
-  vec3 edge = texture2D(uEdge, vec2(s / P, (clamp(t, 0.0, 1.0) * 2.0 + 0.5) / 3.0)).rgb;
+  // sqrt: the soft rows take over soon after the edge (a trace of the map only right next to it)
+  vec3 edge = texture2D(uEdge, vec2(s / P, (sqrt(clamp(t, 0.0, 1.0)) * 2.0 + 0.5) / 3.0)).rgb;
   float k = uStrength * uAmount * fall(t);
   vec3 lin = mix(pow(uBase, vec3(2.2)), pow(edge, vec3(2.2)), k);
   vec3 col = pow(lin, vec3(1.0 / 2.2)) * uAmbient;

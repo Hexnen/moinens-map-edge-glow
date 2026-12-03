@@ -105,10 +105,14 @@ export function blurLoop(buf, n, r) {
   return buf;
 }
 
-/** blur radii of the three rows (texels of EDGE_N): near the map a trace of its structure, far away soft patches */
+/**
+ * blur radii of the three rows (texels of EDGE_N): near the map a trace of its structure, far away soft patches. (First live
+ * clips, 2026-12-03: 0.006 / 0.03 / 0.1 left the near row's detail streaking far out and fanning from the corners on busy
+ * edges; now about twice as wide, and the shader reaches the far rows sooner.)
+ */
 export function blurRadii(blur, n = EDGE_N) {
   const b = Math.min(1, Math.max(0, blur));
-  return [n * 0.006 * b, n * 0.03 * b, n * 0.1 * b].map((r) => Math.round(r));
+  return [n * 0.012 * b, n * 0.055 * b, n * 0.16 * b].map((r) => Math.round(r));
 }
 
 /**

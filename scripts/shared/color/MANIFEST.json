@@ -3,8 +3,8 @@
  "source": "dev-shared/moinen-color/src",
  "version": "1.1.0",
  "stamp": "4aa45d82d0af3e81",
- "commit": "333dfa3cbae04b1904c35634002ef5fe9ab44035",
- "dirty": true,
+ "commit": "c7aec9e0baf9109290e64574c86721153f414705",
+ "dirty": false,
  "algo": "sha256",
  "files": {
   "index.mjs": "fedeb6d938c36209153cc3d8f87cf8f5af268579f3561407585d81bbf28a20b8",
