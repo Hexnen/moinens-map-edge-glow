@@ -1,7 +1,7 @@
 // node dev/test-analyse.mjs — analysis of a map read (border trim, palette, mean), edge bands, the edge bake (perimeter,
 // blur, tone, separate sides) and the shader's perimeter walk (its JS twin): continuous, agrees with the bake's
 import assert from "node:assert/strict";
-import { analyse, edgesOf, bakeEdge, perimeterAt, crop, blurLoop, blurRadii, EDGE_N, EDGE_ROWS, SEGMENTS, pictureRect, seenEdges, bandPoint, mergeSeen, scaleEdges, edgesLab, newHold, BG_TRIM } from "../scripts/analyse.mjs";
+import { analyse, edgesOf, bakeEdge, perimeterAt, crop, blurLoop, blurRadii, EDGE_N, EDGE_ROWS, SEGMENTS, pictureRect, seenEdges, bandPoint, mergeSeen, scaleEdges, edgesLab, newHold, holdShare, litShare, BG_TRIM } from "../scripts/analyse.mjs";
 import { perimeterPos, ringRects, ringGeometry, frameReach } from "../scripts/glow-mesh.mjs";
 import { toOklab, toOklch, linearToSrgb } from "../scripts/shared/color/index.mjs";
 let n = 0;
@@ -176,18 +176,79 @@ t("mergeSeen: seen where seen (and held); unseen: the held colour fading into th
   const a = mergeSeen(seen, fallback, hold, 1000, 4000);
   assert.equal(a.top[0], seen.top[0]); assert.ok(Math.abs(a.top[3] - 0.1) < 1e-7, "never seen: fallback");
   assert.ok(Math.abs(a.right[0] - 0.8) < 1e-7);
-  // later nothing is seen: the held colour fades with exp(-t / holdMs)
-  const b = mergeSeen(null, fallback, hold, 5000, 4000);
-  const want = 0.1 + (0.8 - 0.1) * Math.exp(-1);
+  // later nothing is seen: the held colour fades with a smoothstep over holdMs (half way at holdMs / 2, gone at holdMs)
+  const b = mergeSeen(null, fallback, hold, 3000, 4000);
+  const want = 0.1 + (0.8 - 0.1) * 0.5;
   assert.ok(Math.abs(b.top[0] - want) < 1e-6, `${b.top[0]} vs ${want}`);
   assert.ok(Math.abs(b.top[3] - 0.1) < 1e-7);
-  const c = mergeSeen(null, fallback, hold, 1e9, 4000);
+  const c = mergeSeen(null, fallback, hold, 5000, 4000);
   assert.ok(Math.abs(c.left[0] - 0.1) < 1e-6, "long gone: the fallback");
   // scale / mean
   const s = scaleEdges(fallback, [1, 0.5, 0]); assert.ok(Math.abs(s.top[1] - 0.05) < 1e-7 && s.top[2] === 0);
   const g = edgesLab(fallback), want0 = toOklab([0.1, 0.1, 0.1].map((v) => 255 * linearToSrgb(v)));
   g.forEach((v, k) => assert.ok(Math.abs(v - want0[k]) < 1e-5));
   assert.equal(edgesLab({ top: new Float32Array(3).fill(NaN), right: new Float32Array(0), bottom: new Float32Array(0), left: new Float32Array(0) }), null);
+});
+
+t("holdShare: 1 at once, a smoothstep, exactly 0 at holdMs (the README's fade time is the real one); never held: 0", () => {
+  assert.equal(holdShare(0, 3000), 1);
+  assert.ok(Math.abs(holdShare(1500, 3000) - 0.5) < 1e-12);
+  assert.equal(holdShare(3000, 3000), 0);
+  assert.equal(holdShare(1e9, 3000), 0);
+  assert.equal(holdShare(-Infinity, 3000), 0, "now - (-Infinity) is Infinity: never held");
+  assert.equal(holdShare(Infinity, 3000), 0);
+  for (let t = 0; t < 3000; t += 100) assert.ok(holdShare(t, 3000) >= holdShare(t + 100, 3000), "monotone");
+});
+
+t("mergeSeen with fog (a player): in vision the copy; out of vision Foundry's fog read from the copy (held lit colour fading into it); off screen the fog read last, else the estimate; lit shares", () => {
+  const N = 4, mk = (v) => ({ top: new Float32Array(N * 3).fill(v), right: new Float32Array(N * 3).fill(v), bottom: new Float32Array(N * 3).fill(v), left: new Float32Array(N * 3).fill(v) });
+  const vis = (on) => ({ top: Uint8Array.from(on), right: new Uint8Array(N), bottom: new Uint8Array(N), left: new Uint8Array(N) });
+  const fallback = mk(0.5), hold = newHold(N), est = [];
+  const fog = (on) => ({ vis: vis(on), est: (side, i) => { est.push(`${side}${i}`); return [0.01, 0.01, 0.01]; } });
+  // the first copy: top 0 in vision (lit 0.8), top 1 on screen in fog (the copy shows the remembered map 0.02), the rest unexplored
+  // fog on screen (black) except the right side: off screen
+  const seen = mk(0); seen.top.fill(0.8, 0, 3); seen.top.fill(0.02, 3, 6); seen.right.fill(NaN);
+  const a = mergeSeen(seen, fallback, hold, 1000, 3000, fog([1, 0, 0, 0]));
+  assert.equal(a.top[0], seen.top[0], "in vision: the copy");
+  assert.ok(Math.abs(a.top[3] - 0.02) < 1e-7, "in fog on screen: the fog as the copy shows it, never the map picture");
+  assert.equal(a.left[0], 0, "unexplored on screen: as dark as the fog");
+  assert.ok(Math.abs(a.right[0] - 0.01) < 1e-7, "off screen, never read, out of vision: the estimate");
+  assert.ok(est.includes("right0") && !est.includes("top1"), "the estimate only where nothing was read");
+  assert.equal(a.lit.top[0], 1); assert.equal(a.lit.top[3], 0); assert.equal(a.lit.left[0], 0);
+  // the token walks away: top 0 now in fog on screen (remembered 0.03): the lit colour fades into it over holdMs
+  seen.top.fill(0.03, 0, 3);
+  const b = mergeSeen(seen, fallback, hold, 2500, 3000, fog([0, 0, 0, 0]));
+  assert.ok(Math.abs(b.top[0] - (0.03 + (0.8 - 0.03) * 0.5)) < 1e-6, `half way: ${b.top[0]}`);
+  assert.ok(Math.abs(b.lit.top[0] - 0.5) < 1e-9, "the floor fades with it");
+  const c = mergeSeen(seen, fallback, hold, 4000, 3000, fog([0, 0, 0, 0]));
+  assert.ok(Math.abs(c.top[0] - 0.03) < 1e-7, "remembered: Foundry's explored fog"); assert.equal(c.lit.top[0], 0);
+  // now off screen: the fog's look read last stays (not the estimate, not the map picture)
+  est.length = 0;
+  const d = mergeSeen(null, fallback, hold, 9000, 3000, fog([0, 0, 0, 0]));
+  assert.ok(Math.abs(d.top[0] - 0.03) < 1e-7 && Math.abs(d.top[3] - 0.02) < 1e-7);
+  assert.ok(!est.includes("top0"));
+  // off screen but in vision: the held lit colour fading into the fallback (as the GM's)
+  const e = mergeSeen(null, fallback, hold, 9000, 3000, fog([1, 0, 0, 0]));
+  assert.ok(Math.abs(e.top[0] - 0.5) < 1e-7, "held long ago: the fallback"); assert.equal(e.lit.top[0], 1);
+  // lit again, then out of vision off screen: the stale fog look is forgotten (the edge is explored now): the estimate
+  mergeSeen(mk(0.6), fallback, hold, 10000, 3000, fog([1, 1, 1, 1]));
+  est.length = 0;
+  const g = mergeSeen(null, fallback, hold, 20000, 3000, fog([0, 0, 0, 0]));
+  assert.ok(est.includes("top0") && Math.abs(g.top[0] - 0.01) < 1e-7);
+  assert.equal(litShare(null), 1);
+  assert.ok(Math.abs(litShare(a.lit) - 1 / 16) < 1e-9);
+});
+
+t("bakeEdge with lit shares: the floor lMin only where lit (unexplored black stays black, a dark lit edge is raised)", () => {
+  const N = SEGMENTS, side = (v) => new Float32Array(N * 3).fill(v);
+  const e = { top: side(0), right: side(0), bottom: side(0), left: side(0) };
+  const plain = bakeEdge(e, 1000, 1000, { blur: 0.6, lMin: 0.1, lMax: 0.4 });
+  assert.ok(plain[0] > 0, "no lit shares: the floor raises black");
+  e.lit = { top: side(0), right: side(0), bottom: side(0), left: side(0) };
+  const dark = bakeEdge(e, 1000, 1000, { blur: 0.6, lMin: 0.1, lMax: 0.4 });
+  for (let i = 0; i < EDGE_N * EDGE_ROWS; i++) assert.ok(dark[i * 4] <= 0 && dark[i * 4 + 1] <= 0 && dark[i * 4 + 2] <= 0, "all fog: black");
+  e.lit = { top: side(1), right: side(1), bottom: side(1), left: side(1) };
+  assert.deepEqual([...bakeEdge(e, 1000, 1000, { blur: 0.6, lMin: 0.1, lMax: 0.4 })], [...plain], "all lit: as before");
 });
 
 t("the background of a dark edge with a few lamps stays as dark as the edge looks; lamps still tint their own segment", () => {

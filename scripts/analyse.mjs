@@ -9,7 +9,8 @@
 //   pictureRect(rect, view, pw, ph)   -> {x0, y0, x1, y1}: the map rect on that copy, whole pixels inside the map only
 //   seenEdges(pix, view, rect, depth) -> edgesOf() of the copy (NaN where the edge is off screen)
 //   bandPoint(side, i, rect, depth)   -> the scene point in the middle of a segment's band (the vision test of a player)
-//   mergeSeen(seen, fallback, hold, now, holdMs) -> edges: seen where seen, else what was seen last (fading into the fallback)
+//   mergeSeen(seen, fallback, hold, now, holdMs, fog) -> edges: seen where seen, else what was seen last (fading into the fallback,
+//                                        or for a player into Foundry's fog over the edge); holdShare, litShare
 //   scaleEdges(edges, k), edgesLab(edges, trim) (the background colour of the seen source)
 // Every reduction of edge colours is PERCEPTUAL (OKLab means, moinen-color 1.4.0): a segment's band, the blur along the edge,
 // a side's colour and the background. A linear mean of the light let a few lamps on a dark night edge set the whole
@@ -147,17 +148,25 @@ export function blurRadii(blur, n = EDGE_N) {
 export function bakeEdge(edges, W, H, { blur = 0.6, sides = "continuous", saturation = 1.1, lMin = 0.06, lMax = 0.4 } = {}, n = EDGE_N) {
   const base = new Float32Array(n * 3), px = [0, 0, 0];
   const P = 2 * (W + H);
+  // edges.lit (mergeSeen with fog): the lightness floor lMin only for the lit share of each texel (the fog stays as dark as it is)
+  const litIn = edges.lit ?? null, floor = litIn ? new Float32Array(n * 3) : null;
   if (sides === "separate") {
-    const avg = {};
+    const avg = {}, lavg = {};
     for (const side of ["top", "right", "bottom", "left"]) {
       const m = meanLab(labsOf(edges[side]));
       avg[side] = m ? oklabToLinear(m) : [NaN, NaN, NaN];
+      if (litIn) { const a = litIn[side]; let s = 0; for (let i = 0; i < a.length; i += 3) s += a[i]; const v = a.length ? s / (a.length / 3) : 1; lavg[side] = [v, v, v]; }
     }
-    for (let i = 0; i < n; i++) { const { side } = perimeterAt(((i + 0.5) / n) * P, W, H); base.set(avg[side], i * 3); }
+    for (let i = 0; i < n; i++) {
+      const { side } = perimeterAt(((i + 0.5) / n) * P, W, H);
+      base.set(avg[side], i * 3);
+      if (floor) floor.set(lavg[side], i * 3);
+    }
   } else {
     for (let i = 0; i < n; i++) {
       const { side, f } = perimeterAt(((i + 0.5) / n) * P, W, H);
       base.set(sideAt(edges[side], f, px), i * 3);
+      if (floor) floor.set(sideAt(litIn[side], f, px), i * 3);
     }
   }
   if (!fillGaps(base, n)) return null;
@@ -172,8 +181,10 @@ export function bakeEdge(edges, W, H, { blur = 0.6, sides = "continuous", satura
   const cap = 0.11 * Math.max(1, saturation);
   for (let row = 0; row < EDGE_ROWS; row++) {
     const buf = blurLoop(Float32Array.from(lab), n, radii[row]);
+    const fl = floor ? blurLoop(Float32Array.from(floor), n, radii[row]) : null;
     for (let i = 0; i < n; i++) {
-      const t = fromOklab(tone([buf[i * 3], buf[i * 3 + 1], buf[i * 3 + 2]], { lMin, lMax, sat: saturation, chroma: cap }));
+      const lo = fl ? lMin * Math.min(1, Math.max(0, fl[i * 3])) : lMin;
+      const t = fromOklab(tone([buf[i * 3], buf[i * 3 + 1], buf[i * 3 + 2]], { lMin: lo, lMax, sat: saturation, chroma: cap }));
       const o = (row * n + i) * 4;
       for (let k = 0; k < 3; k++) out[o + k] = Math.max(0, Math.min(255, Math.round(t[k])));
       out[o + 3] = 255;
@@ -250,37 +261,79 @@ export function edgesLab(edges, trim = BG_TRIM) {
   return meanLab(labs, { trim });
 }
 
-/** a hold for mergeSeen: per side the last seen colours and when (-Infinity: never) */
+/**
+ * a hold for mergeSeen: per side the last colours seen lit and when (`val`, `at`; -Infinity: never), and (players, fog) the last
+ * colours read from the fog over the edge and when (`fog`, `fogAt`)
+ */
 export function newHold(n = SEGMENTS) {
   const h = {};
-  for (const side of SIDES4) h[side] = { val: new Float32Array(n * 3), at: new Float64Array(n).fill(-Infinity) };
+  for (const side of SIDES4) h[side] = { val: new Float32Array(n * 3), at: new Float64Array(n).fill(-Infinity), fog: new Float32Array(n * 3), fogAt: new Float64Array(n).fill(-Infinity) };
   return h;
 }
 
 /**
- * The edge colours of the seen source: a segment seen now takes the seen colour (and is held); one not seen now (off screen,
- * or hidden from this player) takes what was seen there last, fading into the fallback (the map picture times the scene's
- * ambient) with a time constant of holdMs, and the fallback alone when it was never seen. Linear light, NaN-free where the
- * fallback is. seen may be null (nothing on screen). -> edges like edgesOf()
+ * The share of a colour held since dt ms ago (1 at once, 0 from holdMs on): a smoothstep, so the fade ends when it says (an
+ * exponential with the same time constant was still visible three times as long).
  */
-export function mergeSeen(seen, fallback, hold, now, holdMs) {
-  const out = {};
+export function holdShare(dt, holdMs) {
+  if (!(dt > 0)) return dt === -Infinity ? 0 : 1;
+  const x = Math.min(1, dt / Math.max(1, holdMs));
+  return 1 - x * x * (3 - 2 * x);
+}
+
+/**
+ * The edge colours of the seen source: a segment seen now takes the seen colour (and is held); one not seen now takes what was
+ * seen there last, fading into a target over holdMs (holdShare), and the target alone when it was never seen. Linear light.
+ * seen may be null (nothing on screen).
+ *   Without fog (the GM, scenes without token vision): the target is the fallback (the map picture times the scene's ambient);
+ *   a segment not seen is one off screen or (seen NaN) dropped by the caller.
+ *   fog {vis, est} (a player on a token-vision scene): vis[side][i] 1 = the player's vision reaches the segment now. A segment
+ *   on screen in the player's vision takes the copy; on screen out of it, the copy shows Foundry's fog there (explored: the
+ *   remembered map, unexplored: the fog's colour), which is the target (and held as the fog's look); off screen in vision: the
+ *   held colour fading into the fallback; off screen out of vision: the fog's look read last, else est(side, i) -> [r, g, b]
+ *   linear (Foundry's fog estimated from the exploration).
+ * -> edges like edgesOf(); with fog also lit: {side: Float32Array n x 3} the share (0..1) of each segment that is lit (the
+ * toning floor applies to that share only: the fog is as dark as Foundry draws it)
+ */
+export function mergeSeen(seen, fallback, hold, now, holdMs, fog = null) {
+  const out = {}, lit = fog ? {} : null;
   for (const side of SIDES4) {
     const f = fallback[side], s = seen?.[side], h = hold[side], o = new Float32Array(f.length);
+    const vis = fog?.vis?.[side], l = fog ? new Float32Array(f.length).fill(1) : null;
     for (let i = 0; i < h.at.length; i++) {
-      const k = i * 3;
-      if (s && !Number.isNaN(s[k])) {
+      const k = i * 3, has = !!s && !Number.isNaN(s[k]);
+      const inView = !fog || (vis ? vis[i] > 0 : false);
+      if (has && inView) {
         o[k] = h.val[k] = s[k]; o[k + 1] = h.val[k + 1] = s[k + 1]; o[k + 2] = h.val[k + 2] = s[k + 2];
         h.at[i] = now;
+        // lit now: the fog's look read before is stale (the edge is explored now)
+        h.fogAt[i] = -Infinity;
         continue;
       }
-      const w = h.at[i] === -Infinity ? 0 : Math.exp(-Math.max(0, now - h.at[i]) / Math.max(1, holdMs));
+      const w = holdShare(now - h.at[i], holdMs);
+      let tgt = f, tk = k;
+      if (fog && !inView) {
+        if (has) { h.fog[k] = s[k]; h.fog[k + 1] = s[k + 1]; h.fog[k + 2] = s[k + 2]; h.fogAt[i] = now; tgt = h.fog; }
+        else if (h.fogAt[i] !== -Infinity) tgt = h.fog;
+        else { tgt = fog.est?.(side, i) ?? [0, 0, 0]; tk = 0; }
+        l[k] = l[k + 1] = l[k + 2] = w;
+      }
       for (let c = 0; c < 3; c++) {
-        const fb = f[k + c];
+        const fb = tgt[tk + c];
         o[k + c] = w <= 0 ? fb : Number.isNaN(fb) ? h.val[k + c] : fb + (h.val[k + c] - fb) * w;
       }
     }
     out[side] = o;
+    if (lit) lit[side] = l;
   }
+  if (lit) out.lit = lit;
   return out;
+}
+
+/** the mean of the lit shares (mergeSeen's lit), 1 without them */
+export function litShare(lit) {
+  if (!lit) return 1;
+  let s = 0, n = 0;
+  for (const side of SIDES4) { const a = lit[side]; for (let i = 0; i < a.length; i += 3) { s += a[i]; n++; } }
+  return n ? s / n : 1;
 }

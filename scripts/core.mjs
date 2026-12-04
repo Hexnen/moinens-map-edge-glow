@@ -151,6 +151,22 @@ export function layerFor({ isGM = false, tokenVision = false, overFog = true, ow
 export const outside = (p, r) => p.x < r.x || p.y < r.y || p.x > r.x + r.width || p.y > r.y + r.height;
 
 /**
+ * Does one of the user's own tokens (Foundry Token placeables) stand outside rect, where it is DRAWN: token.center (the
+ * document's centre, which Foundry moves with each frame of the token's animation). Never the end of the move (updateToken's
+ * changes) nor the document read in the updateToken hook (still the start of the move, Foundry v14): B / A must switch as the
+ * token on screen crosses the map's edge.
+ */
+export function ownOutsideOf(tokens, rect) {
+  for (const t of tokens) {
+    if (!t?.document?.isOwner || t.destroyed) continue;
+    let c = null;
+    try { c = t.center; } catch { /* a token without a position yet */ }
+    if (c && Number.isFinite(c.x) && Number.isFinite(c.y) && outside(c, rect)) return true;
+  }
+  return false;
+}
+
+/**
  * Coalescing of live re-reads: when the next read may run, given the time now, the last read and the pending one (or null).
  * A burst of events gives one read at most gap ms after the previous one; an event while one is pending changes nothing.
  * -> {at, schedule: bool}

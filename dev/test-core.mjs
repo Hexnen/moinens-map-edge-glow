@@ -1,6 +1,7 @@
 // node dev/test-core.mjs — modes, presets, cleaning, the world -> scene -> client merge, the flat colours, falloff curves
 import assert from "node:assert/strict";
-import { MODES, SOURCES, FADE_END_FROM, PRESET_VALUES, GLOW_RANGES, LIVE, EVENT_GAP_MS, resolve, cleanFlag, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex, layerFor, outside, nextRead, smoothShare, ambienceAt } from "../scripts/core.mjs";
+import { readFileSync } from "node:fs";
+import { MODES, SOURCES, FADE_END_FROM, PRESET_VALUES, GLOW_RANGES, LIVE, EVENT_GAP_MS, resolve, cleanFlag, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex, layerFor, outside, ownOutsideOf, nextRead, smoothShare, ambienceAt } from "../scripts/core.mjs";
 import { toOklab, toOklch, hex, fromOklab } from "../scripts/shared/color/index.mjs";
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
@@ -126,6 +127,51 @@ t("live: events by default; continuous only for the glow on a high-quality clien
   assert.equal(resolve({ client: { liveHz: 50 } }).liveHz, 10);
   assert.equal(resolve({ world: { smoothMs: -5 } }).smoothMs, 0);
   assert.equal(resolve({ world: { overFog: false } }).overFog, false);
+});
+
+t("own token outside: where it is DRAWN (token.center), so B / A switch one frame after the drawn token crosses the edge, not one move late; several own tokens", () => {
+  const rect = { x: 500, y: 500, width: 1000, height: 1000 };
+  // a Foundry Token stub: the document holds the start of a move until its animation frames are merged in (v14 Token#animateFrame);
+  // center reads the document's centre, as Foundry's Token#center does
+  const tok = (x, y, owner = true) => {
+    const doc = { x, y, isOwner: owner, getCenterPoint() { return { x: this.x + 50, y: this.y + 50 }; } };
+    return { document: doc, get center() { return doc.getCenterPoint(); }, destroyed: false };
+  };
+  const a = tok(540, 900), mine = [a];
+  assert.equal(ownOutsideOf(mine, rect), false);
+  // updateToken: changes.x = 180 (into the padding), the document still at 540 -> no switch yet (nothing crossed on screen)
+  const changes = { x: 180 };
+  assert.equal(ownOutsideOf(mine, rect), false, "at updateToken the drawn token has not moved");
+  // the animation's frames (refreshToken each): the switch comes on the first frame whose drawn centre is past the edge
+  const layers = [];
+  for (let k = 1; k <= 10; k++) {
+    a.document.x = 540 + ((changes.x - 540) * k) / 10;
+    layers.push(layerFor({ tokenVision: true, ownOutside: ownOutsideOf(mine, rect) }));
+  }
+  const first = layers.indexOf("A"), centre = (k) => 540 + ((180 - 540) * k) / 10 + 50;
+  assert.ok(first > 0 && centre(first + 1) < 500 && centre(first) >= 500, `switches at the crossing frame: ${layers}`);
+  assert.equal(layers.at(-1), "A", "after the animation: A (the token in the padding sees it)");
+  // and back: B again as soon as the drawn centre is on the map, without another move
+  a.document.x = 560;
+  assert.equal(layerFor({ tokenVision: true, ownOutside: ownOutsideOf(mine, rect) }), "B");
+  // several own tokens: one outside is enough; a token of someone else, a destroyed one or one without a position never counts
+  const b = tok(1000, 1000), other = tok(0, 0, false), gone = { ...tok(0, 0), destroyed: true };
+  const nopos = { document: { isOwner: true }, get center() { throw new Error("no position"); } };
+  assert.equal(ownOutsideOf([a, b, other, gone, nopos], rect), false);
+  b.document.x = 1600;
+  assert.equal(ownOutsideOf([a, b, other], rect), true);
+  a.document.x = 100;
+  b.document.x = 1000;
+  assert.equal(ownOutsideOf([a, b], rect), true, "the other one outside now");
+  a.document.x = 540;
+  assert.equal(ownOutsideOf([a, b], rect), false, "both back: B");
+});
+
+t("main.mjs re-checks the layer on refreshToken (the drawn position) and reads it through ownOutsideOf", () => {
+  const src = readFileSync(new URL("../scripts/main.mjs", import.meta.url), "utf8");
+  assert.ok(/Hooks\.on\("refreshToken", onOwnRefresh\)/.test(src));
+  assert.ok(/ownOutsideOf\(canvas\.tokens\?\.placeables/.test(src));
+  assert.ok(!/getCenterPoint\(\)/.test(src), "never the document's centre read in a hook");
 });
 
 t("layer: B only for a player on a token-vision scene with overFog and no own token outside the map; the GM always A", () => {

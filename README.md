@@ -75,12 +75,21 @@ are kept on Save.
   the edge and the background. The background takes the **typical** edge, the middle fifth of the segments by lightness,
   so a dark night map with a few lamps at its edges gets a dark background while each lamp still tints its own part of
   the glow (measured: the linear mean gave a 48 grey-green where the edge looked about 31; now about 31).
-- **Vision:** a player's glow only uses what that player sees. Each edge segment is tested against the player's vision
-  (`canvas.visibility.testVisibility`); a segment not seen keeps its last seen colour for a moment, then fades over ~4 s
-  into the map picture's own colours under the scene's darkness. A light behind a wall, or a lamp carried by a token the
-  player cannot see, never colours that player's glow. The GM sees every edge as the GM's view shows it.
-- Only the part of the map's edge on screen is read; the edges off screen keep their last colours (and fade to the map
-  picture's colours the same way).
+- **Vision and fog (players):** a player's glow is a backlight of what that player sees, fog included. Each edge segment is
+  tested against the player's vision (`canvas.visibility.testVisibility`). In vision it takes the edge as seen, in full
+  colour. Out of vision it takes Foundry's fog over that edge, as the copy shows it: a remembered (explored) edge looks
+  like Foundry's explored fog for this scene (its explored colour and dimming), a never explored edge reveals nothing and
+  is as dark as the unexplored fog (no terrain colours, also on the first frame). A segment that leaves the player's
+  vision fades from its last seen colour into that fog over 3 s (a smoothstep: done at 3 s). The lightness floor of the
+  toning (*lightness min*, and the background's) applies only to the part of the edge in vision, so a black fog stays
+  black: an all-fog edge gives a background as dark as the fog. A light behind a wall, or a lamp carried by a token the
+  player cannot see, never colours that player's glow.
+- **The GM** sees every edge as the GM's view shows it; an edge not seen (off screen, or outside the vision of tokens the
+  GM looks through) keeps its last seen colour and fades over 3 s into the map picture's own colours under the scene's
+  darkness.
+- Only the part of the map's edge on screen is read; the edges off screen keep their last colours. For a player an edge
+  off screen in vision fades to the map picture's colours like the GM's, one out of vision keeps the fog read there last
+  (or, never read, Foundry's fog estimated from the exploration: the unexplored colour, or the explored dimming of the map).
 - **The padding is the glow's alone**, like the wall behind a TV with a backlight: while the edge glow runs, Foundry's
   lighting stays on the map. Its light circles, colours, darkness sources, the scene's darkness and vision effects are
   drawn only over the map's own pixels (each of Foundry's effect layers gets the screen rectangle of the map, snapped to
@@ -113,8 +122,10 @@ outside the map only**:
   Weather and the map's own filters stay under it (they are part of the map). It is darkened by the scene's darkness itself.
 - The map keeps its fog: nothing inside the map's rectangle changes.
 - When one of the player's **own** tokens stands outside the map (in the padding), that token sees the padding around it,
-  so for that player the layer fades out and the colour is drawn under the fog again, as Foundry draws it. It fades back
-  in when the token returns to the map.
+  so for that player the layer fades out (300 ms) and the colour is drawn under the fog again, as Foundry draws it. It
+  fades back in when the token returns to the map. Where the token is **drawn** counts: the switch comes on the frame the
+  moving token's centre crosses the map's edge, and is checked again after every move (with several own tokens, one
+  outside is enough).
 - The GM always sees it under the fog (the GM's view is never changed).
 - Anything standing in the padding is covered for players whose tokens are all inside the map, even if one of them could
   see that far past the edge. Turn the setting off if your scenes use the padding for play.

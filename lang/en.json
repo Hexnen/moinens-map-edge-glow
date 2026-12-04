@@ -24,7 +24,7 @@
   "MMEG.Settings.Mode.Name": "Mode",
   "MMEG.Settings.Mode.Hint": "What fills the grey around the map: one colour picked from the map (main, second or average) or the edge glow, where the colours along the map's edges spill out and fade into the background. Each scene can override it in its configuration (Edge glow tab).",
   "MMEG.Settings.Source.Name": "Glow source",
-  "MMEG.Settings.Source.Hint": "What is seen: the glow takes the colours of the map's edge as each player sees it, with the lighting (darkness, lights, flickering torches, fire), tiles, tokens, drawings and weather, and follows them several times a second, like a TV backlight. A player's glow never shows what that player cannot see: edges in the fog keep the map picture's own colours. The map picture: the colours of the map picture and its tiles, unlit, darkened with the scene.",
+  "MMEG.Settings.Source.Hint": "What is seen: the glow takes the colours of the map's edge as each player sees it, with the lighting (darkness, lights, flickering torches, fire), tiles, tokens, drawings and weather, and follows them several times a second, like a TV backlight. A player's glow never shows what that player cannot see: an edge in the fog looks like Foundry's fog there (remembered: dimmed like the explored map, never explored: as dark as the unexplored fog). The map picture: the colours of the map picture and its tiles, unlit, darkened with the scene.",
   "MMEG.Settings.Preset.Name": "Glow preset",
   "MMEG.Settings.Preset.Hint": "The look of the edge glow. Natural is quiet, Vivid stronger and more colourful, Subtle barely there. Custom uses the values from the glow settings window.",
   "MMEG.Settings.Transition.Name": "Transition (ms)",
