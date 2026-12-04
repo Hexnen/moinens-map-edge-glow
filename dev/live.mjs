@@ -479,3 +479,45 @@ export function fogState() {
     cost: { mapBakes: st.mapBakes, mapBakeMs: sum(st.mapBakeMs), exploredMs: sum(st.exploredMs), visionTests: sum(st.seenTests) }
   };
 }
+
+// A player's fog run on the litScene (token "MMEG player" owned by the player): G.preview sets this client's world values
+// (glow-config preview, no GM needed), resetFog() deletes the player's own exploration with the token in the centre,
+// fogCase(name, preview, {rec, ms, to}) centre (unexplored) -> an edge (seen) -> centre (remembered), fogState() at each step,
+// long tasks, costs; rec: a real-time webm uploaded to Data/mmeg-rec (the folder must exist: a player cannot create it).
+let EXPL = 0, EXPL_FOG = null;
+export async function preview(values) { (await import("../scripts/glow-config.mjs")).GlowConfig.preview(values); }
+export async function resetFog() {
+  const r = canvas.dimensions.sceneRect, doc = canvas.scene.tokens.getName("MMEG player");
+  await Promise.race([doc.update({ x: r.x + 748, y: r.y + 492 }, { animate: false }), wait(5000)]);
+  await wait(800);
+  const ex = canvas.fog.exploration;
+  // (a player may delete the own exploration though the document says isOwner false)
+  if (ex?.id) { try { await Promise.race([ex.delete(), wait(5000)]); } catch (e) { console.warn("resetFog", e); } }
+  await wait(2500);
+}
+export async function fogCase(name, values, { rec = true, ms = 20000, to = [60, 492] } = {}) {
+  if (EXPL_FOG !== canvas.fog) { EXPL_FOG = canvas.fog; canvas.fog.addEventListener("explored", () => EXPL++); }
+  await preview(values);
+  await resetFog();
+  fit(0.62);
+  await wait(1500);
+  const r = canvas.dimensions.sceneRect, doc = canvas.scene.tokens.getName("MMEG player"), LOG = [];
+  const snap = (tag) => () => { const s = fogState(); LOG.push({ tag, shown: s.shown, base: s.base, sides: s.sides, layer: s.layer, explored: s.explored?.mean ?? s.explored, exploredEvents: EXPL }); };
+  const mv = (x, y) => () => { doc.update({ x: r.x + x, y: r.y + y }, { animation: { duration: 1000 } }); };
+  const T0 = performance.now(), lt = [], po = new PerformanceObserver((l) => { for (const e of l.getEntries()) lt.push(`${Math.round(e.startTime - T0)}:${Math.round(e.duration)}`); });
+  po.observe({ type: "longtask" });
+  const before = structuredClone(API().debug().stats);
+  const steps = [[300, snap("start")], [3500, snap("unexplored")], [4000, mv(...to)], [9500, snap("edge-seen")], [10000, mv(748, 492)],
+    [12000, snap("edge-leaving+1s")], [15500, snap("edge-remembered+4.5s")], [19500, snap("edge-remembered")]];
+  let res = null, frames = null;
+  if (rec) res = await recReal(name, ms, steps);
+  else {
+    // the ticker stepped at 60 Hz (a hidden pane runs no animation frames): CPU ms of each frame
+    const fr = await stepRun(steps, ms), sorted = [...fr].sort((a, b) => a - b);
+    frames = { n: fr.length, med: r3(q(sorted, 0.5)), p99: r3(q(sorted, 0.99)), max: r3(sorted.at(-1) ?? 0), over50: fr.filter((x) => x > 50).length };
+  }
+  po.disconnect();
+  const st = API().debug().stats;
+  return { res, frames, LOG, longTasks: lt, cost: { mapBakes: st.mapBakes - before.mapBakes, mapBakeMs: st.mapBakeMs.slice(-30), exploredN: st.explored - before.explored,
+    exploredMs: st.exploredMs.slice(-10), visionTests: st.seenTests.slice(-10) } };
+}
