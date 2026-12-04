@@ -16,11 +16,11 @@
 // Everything is per client and deterministic (every client computes the same), nothing is written to the server unless the
 // GM saves a fixed colour in a scene.
 import { MODULE_ID, MODES, PRESETS, QUALITIES, LIVE, SOURCES, TRANSITION_RANGE, LIVE_HZ_RANGE, SMOOTH_RANGE, PRESET_VALUES, resolve, cleanFlag, cleanGlow, cleanTone, flatColors, flatHexFor, labOfHex, falloffIndex, ease, layerFor, outside, nextRead, toned, ambienceAt } from "./core.mjs";
-import { analyse, edgesOf, bakeEdge, seenEdges, bandPoint, mergeSeen, scaleEdges, meanEdges, newHold, pictureRect } from "./analyse.mjs";
+import { analyse, edgesOf, bakeEdge, seenEdges, bandPoint, mergeSeen, scaleEdges, edgesLab, newHold, pictureRect } from "./analyse.mjs";
 import { SeenCapture } from "./seen.mjs";
 import { GlowMesh, EdgeTextures } from "./glow-mesh.mjs";
 import { MapSource, sourceSide, tilesOver, damageLayer, hasVideo } from "./source.mjs";
-import { readTextureAsync, forgetTexture, disposeReader, mixOklab, fromOklab, toOklab, hex, deltaE, sampleAt, srgbToLinear, linearToSrgb, VERSION as COLOR_VERSION } from "./shared/color/index.mjs";
+import { readTextureAsync, forgetTexture, disposeReader, mixOklab, fromOklab, hex, deltaE, sampleAt, srgbToLinear, VERSION as COLOR_VERSION } from "./shared/color/index.mjs";
 import { registerSceneConfig } from "./scene-config.mjs";
 import { GlowConfig } from "./glow-config.mjs";
 
@@ -772,7 +772,8 @@ const linOfRgb = (rgb) => rgb.map((c) => srgbToLinear(Math.min(1, Math.max(0, c)
 
 /**
  * The seen source's bake: the seen edges (null: none now) merged with what was seen before and the map picture under the
- * scene's darkness, baked like the map source's; the background colour = the merged edges' mean light, toned like the flat
+ * scene's darkness, baked like the map source's; the background colour = the merged edges' perceptual mean (trimmed: as dark or
+ * bright as the edge looks; analyse.mjs edgesLab), toned like the flat
  * colours. -> {data, base: [r, g, b] sRGB 0..1} or null
  */
 function seenBake(d, entry, seen, now = performance.now()) {
@@ -783,8 +784,8 @@ function seenBake(d, entry, seen, now = performance.now()) {
   const merged = mergeSeen(seen, fallback, hold, now, HOLD_MS);
   const data = bakeEdge(merged, dims.sceneRect.width, dims.sceneRect.height, d.glow);
   if (!data) return null;
-  const m = meanEdges(merged);
-  const lab = m ? toned(toOklab(m.map((c) => 255 * linearToSrgb(Math.max(0, c)))), d.tone) : labOfHex(state.shownHex || "#000000");
+  const m = edgesLab(merged);
+  const lab = m ? toned(m, d.tone) : labOfHex(state.shownHex || "#000000");
   const base = fromOklab(lab).map((c) => Math.min(1, Math.max(0, c / 255)));
   if (S && seen) S.merged = true;
   return { data, base };

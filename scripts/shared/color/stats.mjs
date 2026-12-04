@@ -1,10 +1,13 @@
 // moinen-color: statistics over a picture's RGBA bytes (row-major, 4 bytes a pixel, unpremultiplied as getImageData gives them).
 //   sampleAt(data, w, h, x, y, r)        -> "#rrggbb" mean of the opaque pixels round (x, y), "" on a transparent spot
-//   mean(data, w, h, opts)               -> {rgb, lab, hex, weight} or null: the mean colour (linear light by default)
+//   mean(data, w, h, opts)               -> {rgb, lab, hex, weight} or null: the mean colour (linear light by default; "oklab":
+//                                           the perceptual mean, as dark or light as the pixels look)
+//   meanLab(labs, opts)                  -> OKLab or null: the perceptual mean of colours, optionally trimmed by lightness (a
+//                                           few lamps on a dark edge, a few shadows on a bright one do not set it; trim 0.5: the median)
 //   edgeBand(data, w, h, band)           -> a copy where opaque pixels farther than `band` px from the outline are cleared
 //   borderTrim(data, w, h, opts)         -> {x0, y0, x1, y1}: the picture without its black / white / clear border bars
 //   edgeStrips(data, w, h, opts)         -> {top, right, bottom, left}: the mean colour of each segment of a band along each side
-import { toOklab, hex, lin255, linearToSrgb } from "./space.mjs";
+import { toOklab, fromOklab, linearToOklab, hex, lin255, linearToSrgb } from "./space.mjs";
 import { SAMPLE } from "./palette.mjs";
 
 /** The colour under a click: the mean of the opaque pixels in a (2r+1)^2 patch round (x, y), "" where all are clear. */
@@ -26,18 +29,22 @@ const fromLinear = (v) => 255 * linearToSrgb(v);
 
 /**
  * The mean colour of the pixels with alpha >= alphaMin (within `rect` {x0, y0, x1, y1}, default the whole picture).
- * space: "linear" (the true mean of the light, the default) or "srgb" (a plain mean of the bytes); weight: "none" (each pixel
+ * space: "linear" (the true mean of the light, the default), "srgb" (a plain mean of the bytes) or "oklab" (the perceptual
+ * mean: each pixel's OKLab averaged, so a few bright pixels lift it as much as they look, not as much light as they give;
+ * rgb clamped into 0..255, lab the mean itself); weight: "none" (each pixel
  * counts once) or "alpha" (by alpha / 255). -> {rgb: [r, g, b] 0..255 floats, lab, hex, weight: the summed weight}, null when
  * no pixel counts. ("srgb" + "alpha" over the whole picture is ai-gen's coin meanColor, operation for operation.)
  */
 export function mean(data, w, h, { alphaMin = SAMPLE.alpha, space = "linear", weight = "none", rect = null } = {}) {
   if (!data) return null;
-  const L = space === "linear" ? linOf() : null, byAlpha = weight === "alpha";
+  const lab = space === "oklab", L = space === "linear" || lab ? linOf() : null, byAlpha = weight === "alpha";
   let ar = 0, ag = 0, ab = 0, aw = 0;
+  const t = [0, 0, 0];
   const add = (i) => {
     if (data[i + 3] < alphaMin) return;
     const a = byAlpha ? data[i + 3] / 255 : 1;
-    if (L) { ar += L[data[i]] * a; ag += L[data[i + 1]] * a; ab += L[data[i + 2]] * a; }
+    if (lab) { t[0] = L[data[i]]; t[1] = L[data[i + 1]]; t[2] = L[data[i + 2]]; const o = linearToOklab(t); ar += o[0] * a; ag += o[1] * a; ab += o[2] * a; }
+    else if (L) { ar += L[data[i]] * a; ag += L[data[i + 1]] * a; ab += L[data[i + 2]] * a; }
     else { ar += data[i] * a; ag += data[i + 1] * a; ab += data[i + 2] * a; }
     aw += a;
   };
@@ -49,6 +56,10 @@ export function mean(data, w, h, { alphaMin = SAMPLE.alpha, space = "linear", we
     for (let i = 0; i + 3 < n; i += 4) add(i);
   }
   if (!(aw > 0)) return null;
+  if (lab) {
+    const m = [ar / aw, ag / aw, ab / aw], rgb = fromOklab(m).map((c) => Math.min(255, Math.max(0, c)));
+    return { rgb, lab: m, hex: hex(rgb), weight: aw };
+  }
   const rgb = L ? [fromLinear(ar / aw), fromLinear(ag / aw), fromLinear(ab / aw)] : [ar / aw, ag / aw, ab / aw];
   return { rgb, lab: toOklab(rgb), hex: hex(rgb), weight: aw };
 }
@@ -137,4 +148,34 @@ export function edgeStrips(data, w, h, { depth = 0.06, segments = 16, rect = nul
     left: side(false, R.x0, R.x0 + d),
     right: side(false, R.x1 - d, R.x1)
   };
+}
+
+/**
+ * The perceptual mean of colours (OKLab [L, a, b] each): the share `trim` of the darkest and the same share of the lightest (by
+ * L) left out, the rest averaged in OKLab (lightness, and hue and colourfulness with it). trim 0: the plain OKLab mean; 0.5 (or
+ * more): the median by lightness (the middle one, or the mean of the middle two). weights (optional, >= 0, one a colour): each
+ * colour counts that much, the trim cut by summed weight. -> OKLab, null when nothing counts.
+ */
+export function meanLab(labs, { trim = 0, weights = null } = {}) {
+  const idx = [];
+  for (let i = 0; i < labs.length; i++) if (labs[i] && Number.isFinite(labs[i][0]) && (!weights || weights[i] > 0)) idx.push(i);
+  if (!idx.length) return null;
+  const wOf = (i) => (weights ? weights[i] : 1);
+  const tr = Math.min(0.5, Math.max(0, trim));
+  if (tr > 0) idx.sort((x, y) => labs[x][0] - labs[y][0]);
+  let total = 0;
+  for (const i of idx) total += wOf(i);
+  // each colour covers [c0, c1) of the summed weight; the part inside [lo, hi] counts
+  let lo = tr * total, hi = total - lo;
+  if (hi - lo < 1e-9 * total) { const mid = total / 2; lo = mid - 1e-6 * total; hi = mid + 1e-6 * total; }
+  const s = [0, 0, 0];
+  let n = 0, c0 = 0;
+  for (const i of idx) {
+    const c1 = c0 + wOf(i), k = Math.max(0, Math.min(c1, hi) - Math.max(c0, lo));
+    c0 = c1;
+    if (!(k > 0)) continue;
+    const c = labs[i];
+    s[0] += c[0] * k; s[1] += c[1] * k; s[2] += c[2] * k; n += k;
+  }
+  return n > 0 ? [s[0] / n, s[1] / n, s[2] / n] : null;
 }

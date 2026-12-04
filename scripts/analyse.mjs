@@ -10,11 +10,25 @@
 //   seenEdges(pix, view, rect, depth) -> edgesOf() of the copy (NaN where the edge is off screen)
 //   bandPoint(side, i, rect, depth)   -> the scene point in the middle of a segment's band (the vision test of a player)
 //   mergeSeen(seen, fallback, hold, now, holdMs) -> edges: seen where seen, else what was seen last (fading into the fallback)
-//   scaleEdges(edges, k), meanEdges(edges)
-import { suggest, mean, borderTrim, edgeStrips, toOklab, fromOklab, tone, srgbToLinear, linearToSrgb } from "./shared/color/index.mjs";
+//   scaleEdges(edges, k), edgesLab(edges, trim) (the background colour of the seen source)
+// Every reduction of edge colours is PERCEPTUAL (OKLab means, moinen-color 1.4.0): a segment's band, the blur along the edge,
+// a side's colour and the background. A linear mean of the light let a few lamps on a dark night edge set the whole
+// background (2026-12-04: about 48 grey-green where the edge looked 15): a mean in OKLab follows how dark or bright the edge
+// looks, and the background keeps only the typical edge (the middle by lightness, BG_TRIM), so lamps tint their own
+// segments but not the whole background.
+import { suggest, mean, meanLab, borderTrim, edgeStrips, linearToOklab, oklabToLinear, fromOklab, tone, srgbToLinear } from "./shared/color/index.mjs";
 
 /** texels round the perimeter, blur levels (rows), segments a side read from the map */
 export const EDGE_N = 512, EDGE_ROWS = 3, SEGMENTS = 128;
+/**
+ * the share of the darkest and of the lightest edge segments the background colour leaves out (edgesLab): 0.4 keeps the middle
+ * fifth by lightness, the typical edge. Measured live 2026-12-04 (night, darkness 1, lamps at three edges, OKLab L before
+ * toning): band pixels' median 0.243, linear mean 0.446, OKLab mean 0.301, trim 0.2 0.229, 0.4 0.237, median 0.237; with big
+ * lamps (30 % of the edge lit) OKLab mean 0.434, trim 0.2 0.356, 0.3 0.297, 0.4 ~0.25, median 0.247 (band median 0.248). A
+ * plain or lightly trimmed mean still follows the lamps; 0.4 is the median's level but averages a band (no jump when a
+ * flickering lamp crosses the middle).
+ */
+export const BG_TRIM = 0.4;
 
 /** the part `rect` {x0, y0, x1, y1} of an RGBA picture as its own picture */
 export function crop(data, w, h, rect) {
@@ -49,9 +63,12 @@ function sideLinear(list) {
   return out;
 }
 
-/** The band colours along each side (depth = share of the shorter side), linear light; top / bottom left to right, left / right top to bottom. */
+/**
+ * The band colours along each side (depth = share of the shorter side): each segment's perceptual (OKLab) mean, stored as
+ * linear light; top / bottom left to right, left / right top to bottom.
+ */
 export function edgesOf({ data, w, h }, trim, depth) {
-  const s = edgeStrips(data, w, h, { depth, segments: SEGMENTS, rect: trim, space: "linear" });
+  const s = edgeStrips(data, w, h, { depth, segments: SEGMENTS, rect: trim, space: "oklab" });
   return { top: sideLinear(s.top), right: sideLinear(s.right), bottom: sideLinear(s.bottom), left: sideLinear(s.left) };
 }
 
@@ -133,10 +150,8 @@ export function bakeEdge(edges, W, H, { blur = 0.6, sides = "continuous", satura
   if (sides === "separate") {
     const avg = {};
     for (const side of ["top", "right", "bottom", "left"]) {
-      const a = edges[side], s = [0, 0, 0];
-      let c = 0;
-      for (let i = 0; i < a.length / 3; i++) if (!Number.isNaN(a[i * 3])) { for (let k = 0; k < 3; k++) s[k] += a[i * 3 + k]; c++; }
-      avg[side] = c ? s.map((v) => v / c) : [NaN, NaN, NaN];
+      const m = meanLab(labsOf(edges[side]));
+      avg[side] = m ? oklabToLinear(m) : [NaN, NaN, NaN];
     }
     for (let i = 0; i < n; i++) { const { side } = perimeterAt(((i + 0.5) / n) * P, W, H); base.set(avg[side], i * 3); }
   } else {
@@ -146,14 +161,19 @@ export function bakeEdge(edges, W, H, { blur = 0.6, sides = "continuous", satura
     }
   }
   if (!fillGaps(base, n)) return null;
+  // the blur along the edge in OKLab (perceptual: a lamp spreads as bright as it looks, not as much light as it gives)
+  const lab = new Float32Array(n * 3), px3 = [0, 0, 0];
+  for (let i = 0; i < n; i++) {
+    for (let k = 0; k < 3; k++) px3[k] = Math.max(0, base[i * 3 + k]);
+    lab.set(linearToOklab(px3), i * 3);
+  }
   const radii = sides === "separate" ? [0, 0, 0] : blurRadii(blur, n);
   const out = new Uint8Array(n * EDGE_ROWS * 4);
   const cap = 0.11 * Math.max(1, saturation);
   for (let row = 0; row < EDGE_ROWS; row++) {
-    const buf = blurLoop(Float32Array.from(base), n, radii[row]);
+    const buf = blurLoop(Float32Array.from(lab), n, radii[row]);
     for (let i = 0; i < n; i++) {
-      const rgb = [0, 1, 2].map((k) => 255 * linearToSrgb(Math.max(0, buf[i * 3 + k])));
-      const t = fromOklab(tone(toOklab(rgb), { lMin, lMax, sat: saturation, chroma: cap }));
+      const t = fromOklab(tone([buf[i * 3], buf[i * 3 + 1], buf[i * 3 + 2]], { lMin, lMax, sat: saturation, chroma: cap }));
       const o = (row * n + i) * 4;
       for (let k = 0; k < 3; k++) out[o + k] = Math.max(0, Math.min(255, Math.round(t[k])));
       out[o + 3] = 255;
@@ -209,15 +229,25 @@ export function scaleEdges(edges, k) {
   return out;
 }
 
-/** the mean (linear light) of every filled segment of the edges: [r, g, b], null when none is filled */
-export function meanEdges(edges) {
-  const s = [0, 0, 0];
-  let c = 0;
-  for (const side of SIDES4) {
-    const a = edges[side];
-    for (let i = 0; i < a.length; i += 3) if (!Number.isNaN(a[i])) { s[0] += a[i]; s[1] += a[i + 1]; s[2] += a[i + 2]; c++; }
+/** OKLab of each filled segment of a side (linear light, NaN = empty): [[L, a, b] | null] */
+function labsOf(a, out = []) {
+  const t = [0, 0, 0];
+  for (let i = 0; i < a.length; i += 3) {
+    if (Number.isNaN(a[i])) { out.push(null); continue; }
+    t[0] = Math.max(0, a[i]); t[1] = Math.max(0, a[i + 1]); t[2] = Math.max(0, a[i + 2]);
+    out.push(linearToOklab(t));
   }
-  return c ? s.map((v) => v / c) : null;
+  return out;
+}
+
+/**
+ * The background colour of edges (the seen source's): the perceptual mean (OKLab) of every filled segment without the
+ * darkest and the lightest share `trim` (by lightness). -> OKLab, null when none is filled
+ */
+export function edgesLab(edges, trim = BG_TRIM) {
+  const labs = [];
+  for (const side of SIDES4) labsOf(edges[side], labs);
+  return meanLab(labs, { trim });
 }
 
 /** a hold for mergeSeen: per side the last seen colours and when (-Infinity: never) */

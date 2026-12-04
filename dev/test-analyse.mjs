@@ -1,9 +1,9 @@
 // node dev/test-analyse.mjs — analysis of a map read (border trim, palette, mean), edge bands, the edge bake (perimeter,
 // blur, tone, separate sides) and the shader's perimeter walk (its JS twin): continuous, agrees with the bake's
 import assert from "node:assert/strict";
-import { analyse, edgesOf, bakeEdge, perimeterAt, crop, blurLoop, blurRadii, EDGE_N, EDGE_ROWS, SEGMENTS, pictureRect, seenEdges, bandPoint, mergeSeen, scaleEdges, meanEdges, newHold } from "../scripts/analyse.mjs";
+import { analyse, edgesOf, bakeEdge, perimeterAt, crop, blurLoop, blurRadii, EDGE_N, EDGE_ROWS, SEGMENTS, pictureRect, seenEdges, bandPoint, mergeSeen, scaleEdges, edgesLab, newHold, BG_TRIM } from "../scripts/analyse.mjs";
 import { perimeterPos, ringRects, ringGeometry, frameReach } from "../scripts/glow-mesh.mjs";
-import { toOklab, toOklch } from "../scripts/shared/color/index.mjs";
+import { toOklab, toOklch, linearToSrgb } from "../scripts/shared/color/index.mjs";
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
 
@@ -185,8 +185,30 @@ t("mergeSeen: seen where seen (and held); unseen: the held colour fading into th
   assert.ok(Math.abs(c.left[0] - 0.1) < 1e-6, "long gone: the fallback");
   // scale / mean
   const s = scaleEdges(fallback, [1, 0.5, 0]); assert.ok(Math.abs(s.top[1] - 0.05) < 1e-7 && s.top[2] === 0);
-  assert.deepEqual(meanEdges(fallback).map((v) => +v.toFixed(6)), [0.1, 0.1, 0.1]);
-  assert.equal(meanEdges({ top: new Float32Array(3).fill(NaN), right: new Float32Array(0), bottom: new Float32Array(0), left: new Float32Array(0) }), null);
+  const g = edgesLab(fallback), want0 = toOklab([0.1, 0.1, 0.1].map((v) => 255 * linearToSrgb(v)));
+  g.forEach((v, k) => assert.ok(Math.abs(v - want0[k]) < 1e-5));
+  assert.equal(edgesLab({ top: new Float32Array(3).fill(NaN), right: new Float32Array(0), bottom: new Float32Array(0), left: new Float32Array(0) }), null);
+});
+
+t("the background of a dark edge with a few lamps stays as dark as the edge looks; lamps still tint their own segment", () => {
+  const N = SEGMENTS, dark = 0.004, lamp = [0.9, 0.45, 0.1];
+  const side = () => new Float32Array(N * 3).fill(dark);
+  const e = { top: side(), right: side(), bottom: side(), left: side() };
+  for (const i of [10, 11, 60, 61, 100]) e.top.set(lamp, i * 3);           // 5 lamp segments of 512: 1 %
+  for (let i = 30; i < 50; i++) e.left.set(lamp, i * 3);                     // a lit stretch: 20 of 512, 4 %
+  const L = edgesLab(e)[0], Ldark = toOklab([255 * linearToSrgb(dark), 255 * linearToSrgb(dark), 255 * linearToSrgb(dark)])[0];
+  // the old linear mean: 5 % of the segments at 0.9 / 0.45 / 0.1 -> about 0.04 light, OKLab L ~0.37 vs the dark edge's ~0.16
+  assert.ok(Math.abs(L - Ldark) < 0.01, `background L ${L} vs the edge ${Ldark}`);
+  assert.ok(BG_TRIM > 0.05 && BG_TRIM < 0.5);
+  // a mostly lit edge (day) keeps its light: trimming is symmetric
+  const day = { top: side().fill(0.5), right: side().fill(0.5), bottom: side().fill(0.5), left: side().fill(0.5) };
+  for (let i = 0; i < 6; i++) day.top.set([0.002, 0.002, 0.002], i * 3);
+  assert.ok(Math.abs(edgesLab(day)[0] - toOklab([188, 188, 188])[0]) < 0.01);
+  // the lamp still colours its own segment in the bake (near row), well above the dark edge
+  const d = bakeEdge(e, 1000, 1000, { blur: 0.6, lMin: 0.06, lMax: 0.4 });
+  const at = (s) => Math.floor((s / 4000) * EDGE_N), px = (i) => [d[i * 4], d[i * 4 + 1], d[i * 4 + 2]];
+  const lit = px(at(1000 * 10.5 / N)), off = px(at(1000 * 0.9));
+  assert.ok(lit[0] > off[0] + 20 && lit[0] > lit[2], `lamp ${lit} vs dark ${off}`);
 });
 
 console.log(`test-analyse: ${n} passed`);

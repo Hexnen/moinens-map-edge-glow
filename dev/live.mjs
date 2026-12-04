@@ -342,3 +342,86 @@ export async function walk(tokenId, pts, ms = 6000) {
     await wait(ms / pts.length);
   }
 }
+
+/* -------------------------------------------- */
+/*  Perceptual background (2026-12-04)          */
+/* -------------------------------------------- */
+// await G.bgVariants()   the last copy of the screen (the seen source) read again and its edge reduced every way: per segment
+//   linear (the 0.3.0 way) or OKLab; background linear mean (0.3.0), OKLab mean trimmed 0 / 0.1 / 0.2 / 0.3, median. Each as
+//   the toned background (hex, grey byte ~ OKLab L, L). Reference: the band's own pixels, OKLab mean and median L (how the edge
+//   looks), and the map source's background (the map picture's mean x the scene's ambient, toned). The whole map must be on screen.
+export async function bgVariants({ trims = [0, 0.1, 0.2, 0.3, 0.5] } = {}) {
+  const S = API().debug().seen;
+  if (!S?.cap?.rt) return { error: "no seen copy" };
+  const C = await import("../scripts/shared/color/index.mjs");
+  const A = await import("../scripts/analyse.mjs");
+  const K = await import("../scripts/core.mjs");
+  const R = canvas.app.renderer, m = canvas.stage.worldTransform;
+  const pix = await C.readTextureAsync(S.cap.rt, { maxSide: 256, opaque: true });
+  const W = R.view.width, H = R.view.height, view = { a: m.a, d: m.d, tx: m.tx, ty: m.ty, res: W / R.screen.width, W, H };
+  const rect = canvas.dimensions.sceneRect, d = API().decision(), depth = d.glow.depth;
+  const r = A.pictureRect(rect, view, pix.w, pix.h);
+  if (!r) return { error: "map not on screen" };
+  const tone = d.tone, out = (lab) => { const t = K.toned(lab, tone), rgb = C.fromOklab(t); return { hex: C.hex(rgb), L: r3(t[0]), rawL: r3(lab[0]) }; };
+  const strips = (space) => C.edgeStrips(pix.data, pix.w, pix.h, { depth, segments: A.SEGMENTS, rect: r, space });
+  const flat = (s) => ["top", "right", "bottom", "left"].flatMap((k) => s[k]).filter(Boolean);
+  const lin = flat(strips("linear")), ok = flat(strips("oklab"));
+  const linMean = [0, 1, 2].map((k) => lin.reduce((a, x) => a + C.lin255(x.rgb[k]), 0) / lin.length);
+  const res = { segments: ok.length, old_linear: out(C.linearToOklab(linMean)) };
+  for (const t of trims) res[`oklab_trim${t}`] = out(C.meanLab(ok.map((x) => x.lab), { trim: t }));
+  res.module_now = out(A.edgesLab(A.edgesOf(pix, r, depth)));
+  // the band's own pixels
+  const labs = [];
+  const dd = Math.max(1, Math.round(depth * Math.min(r.x1 - r.x0, r.y1 - r.y0)));
+  for (let y = r.y0; y < r.y1; y++) for (let x = r.x0; x < r.x1; x++) {
+    if (x >= r.x0 + dd && x < r.x1 - dd && y >= r.y0 + dd && y < r.y1 - dd) continue;
+    const i = (y * pix.w + x) * 4; labs.push(C.toOklab([pix.data[i], pix.data[i + 1], pix.data[i + 2]]));
+  }
+  res.band_px = { n: labs.length, meanL: r3(C.meanLab(labs)[0]), medianL: r3(C.meanLab(labs, { trim: 0.5 })[0]), p90L: r3(labs.map((x) => x[0]).sort((a, b) => a - b)[Math.floor(labs.length * 0.9)]) };
+  // the map source's background under the scene's darkness
+  try {
+    const c = await API().colorsOf(), amb = canvas.environment.colors.background.rgb.map((v) => C.srgbToLinear(v));
+    const avgLin = C.oklabToLinear(c.average.lab).map((v, k) => v * amb[k]);
+    // (the map source's glow: the toned average, times the ambient in the shader: no second toning)
+    const lab = C.linearToOklab(avgLin.map((v) => Math.max(0, v)));
+    res.map_source = { hex: C.hex(C.fromOklab(lab)), L: r3(lab[0]) };
+  } catch (e) { res.map_source = String(e); }
+  res.shown = API().debug().shown;
+  return res;
+}
+
+/** the whole map on screen (share of the view) */
+export function fit(share = 0.8) {
+  const r = canvas.dimensions.sceneRect, s = canvas.app.renderer.screen;
+  canvas.pan({ x: r.x + r.width / 2, y: r.y + r.height / 2, scale: Math.min(s.width / r.width, s.height / r.height) * share });
+}
+
+/** OKLab L of the edge segments on the last copy (p10 .. max) */
+export async function segL() {
+  const C = await import("../scripts/shared/color/index.mjs"), A = await import("../scripts/analyse.mjs");
+  const S = API().debug().seen, pix = await C.readTextureAsync(S.cap.rt, { maxSide: 256, opaque: true });
+  const R = canvas.app.renderer, m = canvas.stage.worldTransform;
+  const e = A.seenEdges(pix, { a: m.a, d: m.d, tx: m.tx, ty: m.ty, res: R.view.width / R.screen.width, W: R.view.width, H: R.view.height }, canvas.dimensions.sceneRect, API().decision().glow.depth);
+  const L = [];
+  for (const k of SIDES_) { const a = e[k]; for (let i = 0; i < a.length; i += 3) if (!Number.isNaN(a[i])) L.push(C.linearToOklab([a[i], a[i + 1], a[i + 2]])[0]); }
+  L.sort((x, y) => x - y);
+  const p = (f) => r3(L[Math.floor(f * (L.length - 1))]);
+  return { n: L.length, p10: p(0.1), p25: p(0.25), p50: p(0.5), p75: p(0.75), p90: p(0.9), max: p(1) };
+}
+
+/** the colour (as seen: the copy after the fog) at scene points relative to the map's top-left, mean of `n` copies -> ["x,y: #hex L"] */
+export async function probe(pts, { n = 5 } = {}) {
+  const C = await import("../scripts/shared/color/index.mjs");
+  const S = API().debug().seen, acc = pts.map(() => [0, 0, 0]);
+  for (let t = 0; t < n; t++) {
+    S.cap.arm(); await wait(250);
+    const pix = await C.readTextureAsync(S.cap.rt, { maxSide: 512, opaque: true });
+    const R = canvas.app.renderer, m = canvas.stage.worldTransform, r = canvas.dimensions.sceneRect;
+    const kx = pix.w / R.screen.width, ky = pix.h / R.screen.height;
+    pts.forEach(([x, y], j) => {
+      const X = Math.round((m.a * (r.x + x) + m.tx) * kx), Y = Math.round((m.d * (r.y + y) + m.ty) * ky), k = (Y * pix.w + X) * 4;
+      for (let c = 0; c < 3; c++) acc[j][c] += pix.data[k + c] / n;
+    });
+  }
+  return pts.map(([x, y], j) => `${Math.round(x)},${Math.round(y)}: ${C.hex(acc[j])} L${C.toOklab(acc[j])[0].toFixed(3)}`);
+}

@@ -20,10 +20,13 @@
 //   (the edge as lit on screen, seen.mjs) as they are. Layer A goes through two of Foundry's steps the others skip, both undone:
 //   - the lighting multiplies the padding by its illumination (the ambient there, plus lights that reach into it). A fourth
 //     mesh, L, "light", a child of the illumination layer's lights (MAX_COLOR like every light) over the same padding, raises
-//     it to need = max(the glow's brightest channel / the ambience's dimming, the ambient's) (at most 1; 1 under global
-//     light), and A draws its colour divided by need: the product is the glow's colour, at night too. Near a lit edge the
-//     glow lights the padding (and whatever stands in it) as the picture would light a wall; elsewhere L changes nothing (need = the ambient); Foundry's lights reaching into
-//     the padding still light it where they are brighter than need;
+//     it to need = max(the glow's brightest channel / the ambience's dimming, / the background's albedo, the ambient's) (at
+//     most 1; 1 under global light), and A draws its colour divided by need: the product is the glow's colour, at night too.
+//     The padding's albedo (A's colour) is so at most the background's daylight colour (uBase, the toned flat average):
+//     the glow lights the padding (and whatever stands in it) as bright as it looks against that colour, and a Foundry
+//     light reaching into the padding lights a surface of the background's colour (only where it is brighter than need),
+//     never a white wall (the 0.3.0 albedo near a lit edge was up to 1 / dim); with the map source L changes nothing away
+//     from the glow (need = the ambient);
 //   - the primary group's ambience filter (the scene's luminosity, saturation, shadows, tint for its darkness; Foundry's
 //     default luminosity -0.25 at full darkness made A x0.83 at darkness 0.85: a seam at the canvas rectangle, measured
 //     2026-12-03). A draws the filter's inverse (unAmbience), so after it the colour is the glow's again.
@@ -141,8 +144,16 @@ void main() {
     // the illumination the padding gets from L: at least the scene's ambient (Foundry's own padding illumination never exceeds
     // it: then L wins and the product is exact), at least the glow's brightest channel (so the division stays <= 1)
     // ... and enough that undoing a darkening ambience (luminosity < 0: x 1 / (1 + it)) stays <= 1 too (no clamp, no seam)
+    // ... and enough that the padding's albedo (col / need) stays at most the map's toned colour in daylight (uBase: the
+    // flat average, unlit), so a Foundry light reaching into the padding lights a surface of the background's colour, as
+    // Foundry lights its own grey there, not a white wall (0.3.0: col / max(col / dim, ambient), up to 1 / dim near a lit
+    // edge; 2026-12-04 a torch over the left edge lit the padding to a bright orange disc). The map source is unchanged
+    // (its colour is uBase x the ambient: need = the ambient). The seen source: the padding is lit as bright as it looks
+    // against the background's daylight colour (that is also what a token standing in it gets).
     float dim = uAmb.x < 0.0 ? max(1.0 + uAmb.x, 0.05) : 1.0;
-    float need = uForce > 0.5 ? 1.0 : min(1.0, max(max(col.r, max(col.g, col.b)) / dim, max(uIllum.r, max(uIllum.g, uIllum.b))));
+    float cmax = max(col.r, max(col.g, col.b)), imax = max(uIllum.r, max(uIllum.g, uIllum.b));
+    float alb = clamp(max(uBase.r, max(uBase.g, uBase.b)), 1.0 / 255.0, 1.0);
+    float need = uForce > 0.5 ? 1.0 : min(1.0, max(max(cmax / dim, cmax / alb), imax));
     if (uOut < 1.5) { gl_FragColor = vec4(vec3(need), 1.0); return; }
     col = unAmbience(clamp(col / max(need, 1.0 / 255.0), 0.0, 1.0));
   }

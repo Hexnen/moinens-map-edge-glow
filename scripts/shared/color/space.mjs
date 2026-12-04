@@ -10,8 +10,10 @@ export const linearToSrgb = (c) => (c <= 0.0031308 ? c * 12.92 : 1.055 * c ** (1
 export const lin255 = (v) => srgbToLinear(v / 255);
 
 /** OKLab of an sRGB triple [r, g, b] 0..255 */
-export function toOklab([r, g, b]) {
-  const R = lin255(r), G = lin255(g), B = lin255(b);
+export const toOklab = ([r, g, b]) => linearToOklab([lin255(r), lin255(g), lin255(b)]);
+
+/** OKLab of a linear-light RGB triple 0..1 */
+export function linearToOklab([R, G, B]) {
   const l = Math.cbrt(0.4122214708 * R + 0.5363325363 * G + 0.0514459929 * B);
   const m = Math.cbrt(0.2119034982 * R + 0.6806995451 * G + 0.1073969566 * B);
   const s = Math.cbrt(0.0883024619 * R + 0.2817188376 * G + 0.6299787005 * B);
