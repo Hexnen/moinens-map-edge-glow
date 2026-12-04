@@ -460,3 +460,22 @@ export async function stepRun(steps, ms) {
   } finally { if (was) T.start(); }
   return fr;
 }
+
+/* -------------------------------------------- */
+/*  Fog for every source and mode (2026-12-04)  */
+/* -------------------------------------------- */
+// G.fogState()   what this client draws round the map now: decision (mode, source), layer, B's alpha, the background colour
+//   (flat: shown; glow: the tracked base), the edge colour per side (row 0), Foundry's fog colours, the explored analysis,
+//   costs (map-source bakes, explored analyses, vision tests)
+export function fogState() {
+  const D = API().debug(), d = API().decision(), e = D.mesh?.edges ?? D.over?.edges;
+  const hx = (a) => "#" + [...a].map((v) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, "0")).join("");
+  const st = D.stats, sum = (a) => (a.length ? { n: a.length, med: r3(q(a, 0.5)), max: r3(Math.max(...a)) } : null);
+  return {
+    user: game.user.name, mode: d.mode, source: d.source, layer: D.layer, overAlpha: D.over?.alpha ?? null, edgesLit: D.edgesLit,
+    shown: D.shown, base: e ? hx(e.base1) : null, sides: e && D.mesh ? sides() : null,
+    fog: { unexplored: canvas.colors.fogUnexplored.css, explored: canvas.colors.fogExplored.css, overlay: !!canvas.visibility?.visibilityOverlay },
+    explored: D.explored ? { has: !!D.explored.an, mean: D.explored.an?.mean?.hex ?? null } : null,
+    cost: { mapBakes: st.mapBakes, mapBakeMs: sum(st.mapBakeMs), exploredMs: sum(st.exploredMs), visionTests: sum(st.seenTests) }
+  };
+}
