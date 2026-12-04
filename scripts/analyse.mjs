@@ -12,6 +12,9 @@
 //   mergeSeen(seen, fallback, hold, now, holdMs, fog) -> edges: seen where seen, else what was seen last (fading into the fallback,
 //                                        or for a player into Foundry's fog over the edge); holdShare, litShare
 //   scaleEdges(edges, k), edgesLab(edges, trim) (the background colour of the seen source)
+//   inVisionOnly(edges, vis)          -> the map's edges where a player's vision reaches them, NaN elsewhere (the map source for
+//                                        a player goes through mergeSeen's fog too)
+//   exploredAnalysis(pix, trim, grid, gw, gh) -> analyse() of the explored part of the map only (a player's flat colours)
 // Every reduction of edge colours is PERCEPTUAL (OKLab means, moinen-color 1.4.0): a segment's band, the blur along the edge,
 // a side's colour and the background. A linear mean of the light let a few lamps on a dark night edge set the whole
 // background (2026-12-04: about 48 grey-green where the edge looked 15): a mean in OKLab follows how dark or bright the edge
@@ -48,11 +51,35 @@ export function crop(data, w, h, rect) {
  */
 export function analyse({ data, w, h }, { palette: withPalette = true } = {}) {
   const trim = borderTrim(data, w, h);
-  const c = crop(data, w, h, trim);
+  return analyseCrop(crop(data, w, h, trim), w, h, trim, withPalette);
+}
+
+/** analyse() of a crop already cut (c = crop(...) of the w x h picture by trim) */
+function analyseCrop(c, w, h, trim, withPalette) {
   // (palette false: the mean only, for continuous live reads of the glow, whose background is the average colour)
   const palette = withPalette ? suggest(c.data, c.w, c.h, { count: 3, average: "linear", extremes: "demote" }).map((p) => ({ lab: p.lab, hex: p.hex, share: p.share })) : [];
   const m = mean(c.data, c.w, c.h, { space: "linear" });
   return { w, h, trim, palette, mean: m ? { lab: m.lab, hex: m.hex } : null };
+}
+
+/**
+ * The flat-mode analysis of the part of the map a player has EXPLORED (a player's flat colour never shows what lies under the
+ * unexplored fog): the map's read (its border bars cut as `trim`, the map picture's own analysis) with every pixel whose cell of
+ * `grid` (Uint8Array gw x gh over the map, row 0 = top, 1 = explored) is unexplored left out. -> {an (like analyse()), share
+ * (the explored share of the map's pixels)}, null when nothing is explored.
+ */
+export function exploredAnalysis({ data, w, h }, trim, grid, gw, gh, { palette = true } = {}) {
+  const c = crop(data, w, h, trim), out = new Uint8Array(c.data);
+  let kept = 0;
+  for (let y = 0; y < c.h; y++) {
+    const gy = Math.min(gh - 1, Math.floor(((y + (trim.y0 | 0) + 0.5) / h) * gh)) * gw;
+    for (let x = 0; x < c.w; x++) {
+      const gx = Math.min(gw - 1, Math.floor(((x + (trim.x0 | 0) + 0.5) / w) * gw)), o = (y * c.w + x) * 4 + 3;
+      if (grid[gy + gx]) { if (out[o] >= 128) kept++; } else out[o] = 0;
+    }
+  }
+  if (!kept) return null;
+  return { an: analyseCrop({ data: out, w: c.w, h: c.h }, w, h, trim, palette), share: kept / Math.max(1, c.w * c.h) };
 }
 
 /** one side's segments as linear light: Float32Array 3 a segment, NaN where nothing was opaque */
@@ -327,6 +354,23 @@ export function mergeSeen(seen, fallback, hold, now, holdMs, fog = null) {
     if (lit) lit[side] = l;
   }
   if (lit) out.lit = lit;
+  return out;
+}
+
+/**
+ * The map source for a player: the map's edges only where the player's vision reaches them (vis as mergeSeen's fog.vis), NaN
+ * elsewhere, so mergeSeen takes the map where seen and Foundry's fog (its estimate) everywhere else. -> new edges
+ */
+export function inVisionOnly(edges, vis) {
+  const out = {};
+  for (const side of SIDES4) {
+    const a = edges[side], v = vis?.[side], o = new Float32Array(a.length);
+    for (let i = 0; i < a.length / 3; i++) {
+      const on = v ? v[i] > 0 : false;
+      for (let c = 0; c < 3; c++) o[i * 3 + c] = on ? a[i * 3 + c] : NaN;
+    }
+    out[side] = o;
+  }
   return out;
 }
 

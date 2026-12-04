@@ -1,7 +1,7 @@
 // node dev/test-analyse.mjs — analysis of a map read (border trim, palette, mean), edge bands, the edge bake (perimeter,
 // blur, tone, separate sides) and the shader's perimeter walk (its JS twin): continuous, agrees with the bake's
 import assert from "node:assert/strict";
-import { analyse, edgesOf, bakeEdge, perimeterAt, crop, blurLoop, blurRadii, EDGE_N, EDGE_ROWS, SEGMENTS, pictureRect, seenEdges, bandPoint, mergeSeen, scaleEdges, edgesLab, newHold, holdShare, litShare, BG_TRIM } from "../scripts/analyse.mjs";
+import { analyse, edgesOf, bakeEdge, perimeterAt, crop, blurLoop, blurRadii, EDGE_N, EDGE_ROWS, SEGMENTS, pictureRect, seenEdges, bandPoint, mergeSeen, scaleEdges, edgesLab, newHold, holdShare, litShare, inVisionOnly, exploredAnalysis, BG_TRIM } from "../scripts/analyse.mjs";
 import { perimeterPos, ringRects, ringGeometry, frameReach } from "../scripts/glow-mesh.mjs";
 import { toOklab, toOklch, linearToSrgb } from "../scripts/shared/color/index.mjs";
 let n = 0;
@@ -270,6 +270,41 @@ t("the background of a dark edge with a few lamps stays as dark as the edge look
   const at = (s) => Math.floor((s / 4000) * EDGE_N), px = (i) => [d[i * 4], d[i * 4 + 1], d[i * 4 + 2]];
   const lit = px(at(1000 * 10.5 / N)), off = px(at(1000 * 0.9));
   assert.ok(lit[0] > off[0] + 20 && lit[0] > lit[2], `lamp ${lit} vs dark ${off}`);
+});
+
+t("the map source for a player (inVisionOnly + mergeSeen fog): the map only where the vision reaches; unexplored never shows the map, not even after a fade", () => {
+  const N = 4, mk = (v) => ({ top: new Float32Array(N * 3).fill(v), right: new Float32Array(N * 3).fill(v), bottom: new Float32Array(N * 3).fill(v), left: new Float32Array(N * 3).fill(v) });
+  const vis = (on) => ({ top: Uint8Array.from(on), right: new Uint8Array(N), bottom: new Uint8Array(N), left: new Uint8Array(N) });
+  const map = mk(0.7), hold = newHold(N), un = [0.001, 0.002, 0.003];
+  const fog = (on) => ({ vis: vis(on), est: () => un });
+  const m = inVisionOnly(map, vis([1, 0, 0, 0]));
+  assert.equal(m.top[0], map.top[0]); assert.ok(Number.isNaN(m.top[3]) && Number.isNaN(m.left[0]), "out of vision: nothing of the map");
+  assert.ok(Number.isNaN(inVisionOnly(map, null).top[0]), "no vision: nothing");
+  const a = mergeSeen(m, map, hold, 1000, 3000, fog([1, 0, 0, 0]));
+  assert.equal(a.top[0], map.top[0], "in vision: the map");
+  for (const side of ["top", "right", "bottom", "left"]) for (let i = side === "top" ? 1 : 0; i < N; i++)
+    assert.deepEqual([...a[side].subarray(i * 3, i * 3 + 3)].map((v) => +v.toFixed(6)), un, `${side}${i}: the fog, never the map`);
+  // the vision leaves top 0: it fades from the map into the fog estimate, then holds the fog (never the map again)
+  const b = mergeSeen(inVisionOnly(map, vis([0, 0, 0, 0])), map, hold, 2500, 3000, fog([0, 0, 0, 0]));
+  assert.ok(b.top[0] < 0.7 && b.top[0] > 0.01, "half way");
+  const c = mergeSeen(inVisionOnly(map, vis([0, 0, 0, 0])), map, hold, 4100, 3000, fog([0, 0, 0, 0]));
+  assert.ok(Math.abs(c.top[0] - un[0]) < 1e-7, "after the fade: the fog");
+  assert.equal(litShare(c.lit), 0);
+});
+
+t("exploredAnalysis (a player's flat colours): only the explored cells count; nothing explored: null", () => {
+  // red left half, blue right half (with the black frame trimmed)
+  const m = pic(W, H, (x, y) => (x < 6 || y < 6 || x >= W - 6 || y >= H - 6 ? [0, 0, 0, 255] : x < W / 2 ? [200, 40, 30, 255] : [30, 60, 200, 255]));
+  const full = analyse(m), gw = 8, gh = 4, grid = new Uint8Array(gw * gh);
+  assert.equal(exploredAnalysis(m, full.trim, grid, gw, gh), null, "nothing explored");
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw / 2; x++) grid[y * gw + x] = 1;      // the red half explored
+  const e = exploredAnalysis(m, full.trim, grid, gw, gh);
+  assert.ok(e.share > 0.45 && e.share < 0.55, `share ${e.share}`);
+  assert.equal(e.an.palette.length, 1, "the blue half under the fog is not in the palette");
+  assert.ok(toOklch(e.an.mean.lab)[2] < 45, "the mean is red, no blue in it");
+  assert.deepEqual(e.an.trim, full.trim);
+  grid.fill(1);
+  assert.deepEqual(exploredAnalysis(m, full.trim, grid, gw, gh).an.mean, full.mean, "all explored: the map's own");
 });
 
 console.log(`test-analyse: ${n} passed`);

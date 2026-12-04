@@ -31,7 +31,7 @@ https://github.com/Hexnen/moinens-map-edge-glow/releases/latest/download/module.
 | Glow preset | world | Natural | Natural / Vivid / Subtle / Custom |
 | Transition (ms) | world | 600 | Colour change between scenes and after a setting change (instant with reduced motion) |
 | Show above the fog for players | world | on | Players on token-vision scenes see the colour or glow outside the map over the unexplored fog (see below) |
-| Glow source | world | What is seen | What is seen (lit) / The map picture (unlit, darkened with the scene) |
+| Glow source | world | What is seen | What is seen (lit) / The map picture (unlit, darkened with the scene). For players on token-vision scenes both show only what the player sees or remembers (below) |
 | Live | world | On changes | The map picture as the source: Off (read once) / On changes / Continuous (video maps) |
 | Smoothing (ms) | world | 400 | How long a live change of the colours takes (a flicker, a moving light, a new tile) |
 | Glow and colour settings | world (GM window) | | Every glow option (depth, reach, blur, falloff, strength, saturation, lightness min / max, sides) and the toning of the flat colours, previewed live |
@@ -111,8 +111,13 @@ are kept on Save.
   frame only, the reduction about 0.1 ms GPU, 1.7 ms CPU after the read, nothing on other frames; layer A 0.07 ms
   (0.16 ms at 2x), the padding's light 0.01 ms, layer C 0.016 ms (0.05 ms at 2x) a frame. Keeping Foundry's lighting on
   the map saves about 0.02 to 0.03 ms of GPU a frame zoomed out (its filters skip the padding).
-- *The map picture* as the source works as before: the map picture and its tiles, unlit, multiplied by the scene's
-  darkness.
+- *The map picture* as the source: the map picture and its tiles, unlit, multiplied by the scene's darkness. For the GM
+  that is all. For a **player on a token-vision scene** it goes through the same per-segment vision and fog as *What is
+  seen*, without a copy of the screen: a segment in the player's vision takes the map picture there (under the scene's
+  darkness), one out of vision Foundry's fog (remembered: the explored fog's look, never explored: the unexplored fog),
+  fading over the same 3 s when it leaves the vision; the background colour is that edge's typical colour, so the sea under
+  the fog no longer tints the padding. It is baked again only when something changed (the vision, the exploration, the
+  darkness, the map, an option) or while a segment fades; 0 ms otherwise.
 
 ### Players and fog of war
 
@@ -129,6 +134,19 @@ outside the map only**:
   moving token's centre crosses the map's edge, and is checked again after every move (with several own tokens, one
   outside is enough).
 - The GM always sees it under the fog (the GM's view is never changed).
+- **Nothing under the fog shows through it**, whatever the mode or source: the glow follows the player's vision and fog
+  (above), and a flat colour (main, second or average) is picked from the part of the map **this player has explored**
+  (Foundry's exploration tested on a 48 x 48 grid over the map; the unexplored cells' pixels are left out of the palette
+  and the mean). With nothing explored yet the player gets Foundry's own fog round the map; as the player explores, the
+  colour comes in with the transition and follows what is explored (on Foundry's "explored" event, at most every 0.5 s;
+  about 1 ms each). Why not keep the whole map's colour: a flat colour has no place in it, but a sea map's blue or a
+  desert's sand still tells a player what lies under the fog before anyone has been there. A colour the GM fixed for the
+  scene is the GM's choice and shows as it is. (A scene whose fog exploration is off never has anything explored: its
+  players keep Foundry's fog round the map in the flat modes.)
+- A **fog overlay picture** (the scene's or level's fog texture) is part of the unexplored fog's look: where an edge is
+  never read from the screen, the estimate takes the overlay over the edge (times the scene's background colour, as
+  Foundry's fog shader does; its mean colour when Foundry tiles it over the scene) instead of the plain unexplored colour.
+  The overlay is read once (async, cached).
 - Anything standing in the padding is covered for players whose tokens are all inside the map, even if one of them could
   see that far past the edge. Turn the setting off if your scenes use the padding for play.
 

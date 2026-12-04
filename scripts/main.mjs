@@ -14,17 +14,20 @@
 //   the map's edge from it; edges off screen keep what was seen there last, fading into the map picture under the scene's
 //   darkness; for a player, edges out of the player's vision look like Foundry's fog over them (remembered: the explored fog,
 //   never explored: the unexplored fog), the toning's lightness floor only where seen. Its colours are lit already.
+//   Players on token-vision scenes never see what their fog hides, whatever the source or mode: the map source's glow goes
+//   through the same per-segment merge (the map picture where the player's vision reaches the edge, Foundry's fog elsewhere;
+//   "tracked" below), and the flat colours are picked from the part of the map the player has explored (none: Foundry's fog).
 //   The margin is the glow's alone (a TV backlight): while layer A runs, Foundry's lighting is kept on the map's pixels
 //   (margin.mjs), the padding is lit only by the glow's own pass L (glow-mesh.mjs).
 // Everything is per client and deterministic (every client computes the same), nothing is written to the server unless the
 // GM saves a fixed colour in a scene.
-import { MODULE_ID, MODES, PRESETS, QUALITIES, LIVE, SOURCES, TRANSITION_RANGE, LIVE_HZ_RANGE, SMOOTH_RANGE, PRESET_VALUES, resolve, cleanFlag, cleanGlow, cleanTone, flatColors, flatHexFor, labOfHex, falloffIndex, ease, layerFor, outside, ownOutsideOf, nextRead, toned, ambienceAt } from "./core.mjs";
-import { analyse, edgesOf, bakeEdge, seenEdges, bandPoint, mergeSeen, scaleEdges, edgesLab, newHold, pictureRect, litShare, SEGMENTS } from "./analyse.mjs";
+import { MODULE_ID, MODES, FLAT_MODES, PRESETS, QUALITIES, LIVE, SOURCES, TRANSITION_RANGE, LIVE_HZ_RANGE, SMOOTH_RANGE, PRESET_VALUES, resolve, cleanFlag, cleanGlow, cleanTone, flatColors, flatHexFor, labOfHex, falloffIndex, ease, layerFor, outside, ownOutsideOf, nextRead, toned, ambienceAt } from "./core.mjs";
+import { analyse, edgesOf, bakeEdge, seenEdges, bandPoint, mergeSeen, scaleEdges, edgesLab, newHold, pictureRect, litShare, inVisionOnly, exploredAnalysis, SEGMENTS } from "./analyse.mjs";
 import { SeenCapture } from "./seen.mjs";
 import { MapClip } from "./margin.mjs";
 import { GlowMesh, EdgeTextures } from "./glow-mesh.mjs";
 import { MapSource, sourceSide, tilesOver, damageLayer, hasVideo } from "./source.mjs";
-import { readTextureAsync, forgetTexture, disposeReader, mixOklab, fromOklab, hex, deltaE, sampleAt, srgbToLinear, linearToSrgb, VERSION as COLOR_VERSION } from "./shared/color/index.mjs";
+import { readTextureAsync, forgetTexture, disposeReader, mixOklab, fromOklab, oklabToLinear, hex, deltaE, sampleAt, srgbToLinear, linearToSrgb, VERSION as COLOR_VERSION } from "./shared/color/index.mjs";
 import { registerSceneConfig } from "./scene-config.mjs";
 import { GlowConfig } from "./glow-config.mjs";
 
@@ -34,12 +37,13 @@ const CACHE_MAX = 12;             // analyses kept (per map picture)
 const OVER_FADE_MS = 300;         // layer B fading in / out (a player's token walking into / out of the padding)
 const SETTLE_MS = 3000;           // moinen-maps' damage plays an entry: read once more when it has settled
 const SEEN_SIDE = 256;            // the seen source: the copy of the screen is read 256 px on its longer side
+const EXPLORED_GRID = 48;         // a player's flat colours: the map's exploration tested on a grid of at most 48 x 48 cells
 const HOLD_MS = 3000;             // the seen source: an edge no longer seen fades (smoothstep) into the map picture's colours, for a
                                   // player into Foundry's fog over it, in 3 s
 
 /** analyses per map: key -> {pix, an, edges: Map(depth -> edges), bakes: Map(key -> Uint8Array), video} (LRU) */
 const cache = new Map();
-const stats = { seenReads: 0, seenMs: [], seenAsyncMs: [], seenTests: [], seenSkipped: 0, seenOff: 0, lights: 0, lightsDestroyed: 0, captures: 0, capturesDestroyed: 0, analyses: 0, analyseMs: [], readMs: [], bakes: 0, bakeMs: [], meshes: 0, meshesDestroyed: 0, overs: 0, oversDestroyed: 0, beyonds: 0, beyondsDestroyed: 0, transitions: 0, conflicts: 0, liveReads: 0, liveMs: [], liveAsyncMs: [], liveSkipped: 0 };
+const stats = { seenReads: 0, seenMs: [], seenAsyncMs: [], seenTests: [], seenSkipped: 0, seenOff: 0, lights: 0, lightsDestroyed: 0, captures: 0, capturesDestroyed: 0, analyses: 0, analyseMs: [], readMs: [], bakes: 0, bakeMs: [], meshes: 0, meshesDestroyed: 0, overs: 0, oversDestroyed: 0, beyonds: 0, beyondsDestroyed: 0, transitions: 0, conflicts: 0, liveReads: 0, liveMs: [], liveAsyncMs: [], liveSkipped: 0, mapBakes: 0, mapBakeMs: [], explored: 0, exploredMs: [] };
 const pushMs = (arr, ms) => { arr.push(+ms.toFixed(2)); if (arr.length > 50) arr.shift(); };
 
 const state = {
@@ -58,7 +62,9 @@ const state = {
   overFade: null,       // {from, to, t0, ms}: layer B fading in / out
   layer: "A",           // the layer this client shows now
   ownOut: false,        // one of this user's own tokens drawn outside the map at the last check
-  vision: null,         // a player's vision over the edge {key, vis, dirty} (visionOf), until Foundry refreshes the vision
+  vision: null,         // a player's vision over the edge {key, vis, dirty, at} (visionOf), until Foundry refreshes the vision
+  explored: null,       // a player's flat colours: {entry, an, dirty} the analysis of the explored part of the map (exploredAnOf)
+  onExplored: null,     // the listener on canvas.fog's "explored" event while a board is up
   anim: null,           // {from, to, fadeFrom, fadeTo, t0, ms, after}
   tick: null,           // the ticker callback while anything animates (a transition, a live crossfade, layer B's fade)
   liveEntry: null,      // live: the analysis of the map as shown (with tiles / damage), null = the map picture's own
@@ -232,7 +238,9 @@ function targetNow({ cachedOnly = false } = {}) {
   const d = decision();
   if (!canvas?.ready && !canvas?.scene) return { d, hex: "", lab: null, entry: null };
   const entry = d.mode === "off" ? null : (state.liveEntry ?? entryNow({ cachedOnly }));
-  const colors = entry ? flatColors(entry.an, d.tone) : null;
+  // a player's flat colour (not one the GM fixed): from the explored part of the map only
+  const an = entry && FLAT_MODES.includes(d.mode) && !d.color && fogMode() ? exploredAnOf(entry) : entry?.an;
+  const colors = an ? flatColors(an, d.tone) : null;
   const h = flatHexFor(d.mode, colors, d.color);
   return { d, hex: h, lab: h ? labOfHex(h) : null, entry };
 }
@@ -331,7 +339,7 @@ function dropSeen() {
   const S = state.seen;
   if (!S) return;
   if (S.tick) canvas?.app?.ticker?.remove(S.tick);
-  S.cap.destroy();
+  S.cap?.destroy();
   stats.capturesDestroyed++;
   state.seen = null;
 }
@@ -364,12 +372,13 @@ function ensureMesh(d, entry, smooth = 0) {
   const dims = canvas.dimensions, primary = canvas.primary;
   if (!entry || !dims || !primary) { destroyMesh(); return false; }
   const map = dims.sceneRect, W = map.width, H = map.height;
-  const seen = d.source === "seen";
+  const seen = tracked(d);
   state.edgesLit = seen;
   if (seen) {
-    // the seen source: its own bakes (seenRead); until the first, the map picture under the scene's darkness (no lit flash)
+    // the seen source: its own bakes (seenRead); until the first, the map picture under the scene's darkness (no lit flash);
+    // the map source for a player: the map where the player's vision reaches, Foundry's fog elsewhere (seenTick bakes again)
     if (!state.seen?.merged) {
-      const b = seenBake(d, entry, null);
+      const b = seenBake(d, entry, d.source === "seen" ? null : MAP_IN_VISION);
       if (!b) { destroyMesh(); return false; }
       putEdge(b.data, state.edges?.has ? smooth : 0, b.base);
     }
@@ -659,7 +668,7 @@ export function refresh(reason = "api") {
     } else if (glow) setAmount(1);
     if (state.anim) { startTicker(); frame(); } else paint(t.lab);
     // the seen source (glow, high quality): the capture after the fog, then layer B after it
-    if (glow && d.source === "seen") ensureSeen(d); else dropSeen();
+    if (glow && tracked(d)) ensureSeen(d); else dropSeen();
     // layer B shows the glow while layer A has one (also while it fades out after a switch to a flat mode)
     ensureOver(d, !!state.mesh);
     ensureBeyond(d, !!state.mesh);
@@ -793,8 +802,12 @@ function staticEdges(entry, depth) {
 
 const linOfRgb = (rgb) => rgb.map((c) => srgbToLinear(Math.min(1, Math.max(0, c))));
 
+/** seenBake's `seen` for the map source of a player: the map picture where the player's vision reaches the edge */
+const MAP_IN_VISION = "map";
+
 /**
- * The seen source's bake: the seen edges (null: none now) merged with what was seen before and the map picture under the
+ * The glow's bake through the edge as this client sees it (tracked): the seen source's, and the map source's for a player.
+ * The seen source's bake: the seen edges (null: none now; MAP_IN_VISION: the map picture where the player's vision reaches) merged with what was seen before and the map picture under the
  * scene's darkness, baked like the map source's; the background colour = the merged edges' perceptual mean (trimmed: as dark or
  * bright as the edge looks; analyse.mjs edgesLab), toned like the flat
  * colours. -> {data, base: [r, g, b] sRGB 0..1} or null
@@ -807,6 +820,7 @@ function seenBake(d, entry, seen, now = performance.now(), vis = undefined) {
   const fallback = scaleEdges(pic, linOfRgb(ambientRgb()));
   // a player on a token-vision scene: what is not in the player's vision now looks like Foundry's fog over it
   const fog = fogMode() ? { vis: vis === undefined ? visionOf(dims.sceneRect, d.glow.depth) : vis, est: fogEstimate(pic, fallback, dims.sceneRect, d.glow.depth) } : null;
+  if (seen === MAP_IN_VISION) seen = fog ? inVisionOnly(fallback, fog.vis) : fallback;
   const merged = mergeSeen(seen, fallback, hold, now, HOLD_MS, fog);
   const data = bakeEdge(merged, dims.sceneRect.width, dims.sceneRect.height, d.glow);
   if (!data) return null;
@@ -823,13 +837,17 @@ function seenBake(d, entry, seen, now = performance.now(), vis = undefined) {
 function ensureSeen(d) {
   const host = canvas.visibility?.parent, vis = canvas.visibility;
   if (!host || !vis) { dropSeen(); return; }
+  const capture = d.source === "seen";
+  // the map source for a player has no copy of the screen (switching sources: a new hold, the edge read afresh)
+  if (state.seen && !!state.seen.cap !== capture) dropSeen();
   if (!state.seen) {
-    state.seen = { cap: new SeenCapture(`${MODULE_ID}-seen`), hold: newHold(), busy: false, next: 0, tick: null, merged: false, hz: d.liveHz };
-    stats.captures++;
+    state.seen = { cap: capture ? new SeenCapture(`${MODULE_ID}-seen`) : null, hold: newHold(), busy: false, next: 0, tick: null, merged: false, hz: d.liveHz, dirty: true };
+    if (capture) stats.captures++;
   }
   const S = state.seen;
   S.hz = d.liveHz;
-  placeAfter(host, vis, S.cap.node);
+  S.dirty = true;     // options, a live re-read, the map: bake again on the next tick
+  if (S.cap) placeAfter(host, vis, S.cap.node);
   if (!S.tick && canvas.app?.ticker) {
     S.tick = () => seenTick(S);
     S.next = 0;
@@ -851,10 +869,22 @@ function mapOnScreen() {
  */
 function seenTick(S) {
   if (state.seen !== S || !canvas?.ready) return;
-  const shot = S.cap.take();
+  const shot = S.cap?.take();
   if (shot) { seenRead(S, shot); return; }
   const now = performance.now();
-  if (S.busy || S.cap.armed || now < S.next) return;
+  if (S.busy || S.cap?.armed || now < S.next) return;
+  if (!S.cap) {
+    // the map source for a player: a bake only when something changed (the vision, the exploration, the darkness, the map, the
+    // options) or a segment that left the vision is still fading into the fog
+    const V = state.vision;
+    if (!S.dirty && V && !V.dirty && now > V.at + HOLD_MS + 1000 / Math.max(1, S.hz)) return;
+    S.next = now + 1000 / Math.max(1, S.hz);
+    S.dirty = false;
+    seenApply(S, MAP_IN_VISION, now);
+    stats.mapBakes++;
+    pushMs(stats.mapBakeMs, performance.now() - now);
+    return;
+  }
   S.next = now + 1000 / Math.max(1, S.hz);
   if (mapOnScreen()) { S.cap.arm(); return; }
   stats.seenOff++;
@@ -902,6 +932,9 @@ function hideUnseen(seen, rect, depth) {
 /** a player on a token-vision scene (the GM's view is never changed: a GM looking through tokens keeps the map's fallback) */
 const fogMode = () => !game.user?.isGM && !!canvas.scene?.tokenVision;
 
+/** the glow bakes through the edge as this client sees it: the seen source, or any source for a player (fogMode) */
+const tracked = (d) => d.mode === "glow" && (d.source === "seen" || fogMode());
+
 /**
  * A player's vision over the edge: per side Uint8Array(SEGMENTS), 1 where the band's middle is in the player's vision now
  * (every segment, on screen or not); all 0 without an active vision source (Foundry shows the player only fog then).
@@ -921,7 +954,9 @@ function visionOf(rect, depth) {
     }
   }
   pushMs(stats.seenTests, performance.now() - t0);
-  state.vision = { key, vis: out, dirty: false };
+  // `at`: when the vision over the edge last changed (a segment that left it fades into the fog for HOLD_MS from then)
+  const same = C && C.key === key && ["top", "right", "bottom", "left"].every((s) => C.vis[s].every((v, i) => v === out[s][i]));
+  state.vision = { key, vis: out, dirty: false, at: same ? C.at : performance.now() };
   return out;
 }
 
@@ -934,21 +969,83 @@ function fogEstimate(pic, fallback, rect, depth) {
   const col = (c, d) => { try { return c?.rgb ?? d; } catch { return d; } };
   const un = linOfRgb(col(canvas.colors?.fogUnexplored, [0, 0, 0])), ec = col(canvas.colors?.fogExplored, [0, 0, 0]);
   const srgb = (v) => linearToSrgb(Math.min(1, Math.max(0, v)));
+  const over = overlayEdges(depth), bg = col(canvas.colors?.background, [1, 1, 1]);
+  // the unexplored fog with a fog overlay picture (VisibilityFilter): the overlay times the scene's background colour where the
+  // overlay is opaque (its edge band over the map, or its mean when Foundry tiles it over the scene), the fog's colour elsewhere
+  const unAt = (side, i) => {
+    const o = !over ? null : over.mean ?? over.edges[side].subarray(i * 3, i * 3 + 3);
+    if (!o || Number.isNaN(o[0])) return un;
+    return [0, 1, 2].map((c) => srgbToLinear(Math.min(1, srgb(o[c]) * bg[c])));
+  };
   return (side, i) => {
     let explored = false;
     try { explored = !!canvas.fog?.isPointExplored?.(bandPoint(side, i, rect, depth)); } catch { /* unexplored */ }
-    if (!explored) return un;
+    if (!explored) return unAt(side, i);
     const k = i * 3, b = [0, 1, 2].map((c) => srgb(pic[side][k + c])), u = [0, 1, 2].map((c) => srgb(fallback[side][k + c]));
-    if (b.some(Number.isNaN)) return un;
+    if (b.some(Number.isNaN)) return unAt(side, i);
     const reflec = 0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2];
     return [0, 1, 2].map((c) => srgbToLinear(Math.min(1, 0.5 * Math.min(1, ec[c] * reflec + b[c] * ec[c]) + 0.5 * u[c])));
   };
 }
 
-/** a seen bake onto the glow (seen: the copy's edges, null = none now), crossfaded over smoothMs */
+/**
+ * The scene's fog overlay picture (Foundry's visibility overlay) as the fog estimate needs it: {edges} its edge bands when it is
+ * laid over the map (the map picture's size: Foundry aligns it with the map), {mean} its mean colour when Foundry tiles it over
+ * the scene; null without one or while it is read (async, cached like a map picture: the estimate takes it from the next bake).
+ * Linear light, NaN = transparent.
+ */
+function overlayEdges(depth) {
+  const fo = canvas.visibility?.visibilityOverlay, tex = fo?.texture, bkg = background();
+  if (!tex?.baseTexture?.valid) return null;
+  const entry = entryOfTexture(tex, `fog-overlay|${tex.baseTexture.cacheId ?? ""}`, { then: () => { if (state.seen) state.seen.dirty = true; } });
+  if (!entry) return null;
+  const bt = tex.baseTexture, mt = bkg?.texture?.baseTexture;
+  if (mt && bt.realWidth === mt.realWidth && bt.realHeight === mt.realHeight) return { edges: staticEdges(entry, depth) };
+  const m = entry.an.mean?.lab;
+  return { mean: m ? oklabToLinear(m) : [NaN, NaN, NaN] };
+}
+
+/**
+ * A player's flat colours (fogMode, a flat mode, no colour the GM fixed): the analysis of the part of the map this player has
+ * explored (Foundry's exploration tested on a grid, analyse.mjs exploredAnalysis), so the colour never shows what lies under the
+ * unexplored fog; null while nothing is explored (Foundry's own colour, so its fog shows). Cached until the exploration changes
+ * (canvas.fog's "explored" event) or the map's read does.
+ */
+function exploredAnOf(entry) {
+  const X = state.explored;
+  if (X && X.entry === entry && !X.dirty) return X.an;
+  const r = canvas.dimensions?.sceneRect;
+  if (!r || !canvas.fog?.isPointExplored) return null;
+  const t0 = performance.now();
+  const gw = Math.max(1, Math.round(EXPLORED_GRID * Math.min(1, r.width / r.height))), gh = Math.max(1, Math.round(EXPLORED_GRID * Math.min(1, r.height / r.width)));
+  const grid = new Uint8Array(gw * gh);
+  let any = false;
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+    let e = false;
+    try { e = canvas.fog.isPointExplored({ x: r.x + ((x + 0.5) / gw) * r.width, y: r.y + ((y + 0.5) / gh) * r.height }); } catch { /* unexplored */ }
+    if (e) { grid[y * gw + x] = 1; any = true; }
+  }
+  const an = any ? exploredAnalysis(entry.pix, entry.an.trim, grid, gw, gh)?.an ?? null : null;
+  state.explored = { entry, an, dirty: false };
+  stats.explored++;
+  pushMs(stats.exploredMs, performance.now() - t0);
+  return an;
+}
+
+/** Foundry's exploration changed (its pixels read back, at most every 500 ms): a player's fog estimate and flat colour follow */
+function onExplored() {
+  if (state.seen) state.seen.dirty = true;
+  if (!state.explored) return;
+  state.explored.dirty = true;
+  if (!canvas?.ready || !fogMode()) return;
+  const d = decision();
+  if (FLAT_MODES.includes(d.mode) && !d.color) refresh("explored");
+}
+
+/** a seen bake onto the glow (seen: the copy's edges, null = none now, MAP_IN_VISION), crossfaded over smoothMs */
 function seenApply(S, seen, now) {
   const d = decision();
-  if (d.mode !== "glow" || d.source !== "seen" || !state.mesh) return;
+  if (d.mode !== "glow" || !tracked(d) || !state.mesh) return;
   const entry = state.liveEntry ?? entryNow({ cachedOnly: true });
   const b = seenBake(d, entry, seen, now);
   if (!b) return;
@@ -985,6 +1082,8 @@ function onDrawPrimary() {
 function onTearDownPrimary() {
   stopTicker();
   state.vision = null;
+  state.explored = null;
+  if (state.onExplored) { try { state.onExplored.fog.removeEventListener("explored", state.onExplored.fn); } catch { /* gone */ } state.onExplored = null; }
   state.anim = null;
   clearTimeout(state.videoTimer);
   resetLive();
@@ -1067,7 +1166,7 @@ function api() {
     /** dev: counters and timings; the meshes (A, B, C), the layer, the cache, live */
     debug: () => ({ stats, cache: [...cache.keys()], shown: state.shownHex, mesh: state.mesh, over: state.over, beyond: state.beyond, layer: state.layer, anim: !!state.anim,
       ticking: !!state.tick, live: { ...state.live, entry: !!state.liveEntry, source: state.source }, colorLib: COLOR_VERSION,
-      light: state.light, clip: state.clip, seen: state.seen, edgesLit: state.edgesLit })
+      light: state.light, clip: state.clip, seen: state.seen, edgesLit: state.edgesLit, vision: state.vision, explored: state.explored })
   };
 }
 
@@ -1088,7 +1187,14 @@ function afterFrame(fn) {
   const id = canvas.scene?.id, T = canvas.app.ticker;
   T.addOnce(() => T.addOnce(() => { if (canvas.ready && canvas.scene?.id === id) fn(); }, null, PIXI.UPDATE_PRIORITY.UTILITY), null, PIXI.UPDATE_PRIORITY.UTILITY);
 }
-Hooks.on("canvasReady", () => afterFrame(() => refresh("ready")));
+Hooks.on("canvasReady", () => {
+  // a player's exploration: the fog estimate and the flat colours follow it (FogManager dispatches "explored")
+  const fog = canvas.fog;
+  // a player's explored colour worked out while the board was drawn may predate Foundry's first read of the exploration
+  state.explored = null;
+  if (fog?.addEventListener && !state.onExplored) { fog.addEventListener("explored", onExplored); state.onExplored = { fog, fn: onExplored }; }
+  afterFrame(() => refresh("ready"));
+});
 Hooks.on("updateScene", onUpdateScene);
 Hooks.on("canvasTearDown", () => { if (!game.ready) return; for (const e of cache.values()) if (e.video) cache.delete(e.key); });
 // layer B: the user's own tokens in / out of the padding. Where they are DRAWN (ownOutside): updateToken comes at the start of a
@@ -1113,6 +1219,8 @@ Hooks.on("updateActor", (actor, changes) => { if ("ownership" in changes && !gam
 // layers B and C multiply by the scene's ambient themselves (layer A gets darkness from Foundry's lighting); every darkness step
 // the seen source: layers A and L follow the padding's illumination (A divides by it); its colours follow on the next copy
 Hooks.on("initializeCanvasEnvironment", () => {
+  // the map source for a player: its bake holds the darkness (lit like the seen source's): bake again on the next tick
+  if (state.seen && !state.seen.cap) state.seen.dirty = true;
   const a = ambientNow(), l = lighting();
   for (const f of frames()) f.setLook({ ambient: a });
   for (const m of [state.mesh, state.light]) if (m && !m.destroyed) m.setLook({ ambient: a, ...l });
