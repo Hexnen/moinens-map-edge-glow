@@ -58,6 +58,7 @@ const state = {
   overFade: null,       // {from, to, t0, ms}: layer B fading in / out
   layer: "A",           // the layer this client shows now
   ownOut: false,        // one of this user's own tokens drawn outside the map at the last check
+  vision: null,         // a player's vision over the edge {key, vis, dirty} (visionOf), until Foundry refreshes the vision
   anim: null,           // {from, to, fadeFrom, fadeTo, t0, ms, after}
   tick: null,           // the ticker callback while anything animates (a transition, a live crossfade, layer B's fade)
   liveEntry: null,      // live: the analysis of the map as shown (with tiles / damage), null = the map picture's own
@@ -906,6 +907,10 @@ const fogMode = () => !game.user?.isGM && !!canvas.scene?.tokenVision;
  * (every segment, on screen or not); all 0 without an active vision source (Foundry shows the player only fog then).
  */
 function visionOf(rect, depth) {
+  // the same until Foundry refreshes the vision (sightRefresh: a token moved, a wall, a light, a door): the tests are skipped
+  // between (512 point tests cost 1 to 20 ms by the sources round)
+  const key = `${rect.x},${rect.y},${rect.width},${rect.height},${depth}`, C = state.vision;
+  if (C && C.key === key && !C.dirty) return C.vis;
   const t0 = performance.now(), out = {};
   const any = !!canvas.effects?.visionSources?.some((s) => s.active);
   for (const side of ["top", "right", "bottom", "left"]) {
@@ -916,6 +921,7 @@ function visionOf(rect, depth) {
     }
   }
   pushMs(stats.seenTests, performance.now() - t0);
+  state.vision = { key, vis: out, dirty: false };
   return out;
 }
 
@@ -978,6 +984,7 @@ function onDrawPrimary() {
 
 function onTearDownPrimary() {
   stopTicker();
+  state.vision = null;
   state.anim = null;
   clearTimeout(state.videoTimer);
   resetLive();
@@ -1097,6 +1104,8 @@ function onOwnRefresh(token, flags) {
   if (ownOutside() !== state.ownOut) onLayerChange();
 }
 Hooks.on("refreshToken", onOwnRefresh);
+// a player's vision over the edge is tested again after Foundry refreshed the vision
+for (const h of ["sightRefresh", "initializeVisionSources", "initializeLightSources"]) Hooks.on(h, () => { if (state.vision) state.vision.dirty = true; });
 // a token drawn or removed (a new board, another level, a token the user just got)
 Hooks.on("drawToken", (token) => { if (!game.user?.isGM && token?.document?.isOwner) afterFrame(onLayerChange); });
 Hooks.on("destroyToken", (token) => { if (!game.user?.isGM && token?.document?.isOwner && canvas?.ready) afterFrame(onLayerChange); });

@@ -426,3 +426,37 @@ export async function probe(pts, { n = 5 } = {}) {
   }
   return pts.map(([x, y], j) => `${Math.round(x)},${Math.round(y)}: ${C.hex(acc[j])} L${C.toOklab(acc[j])[0].toFixed(3)}`);
 }
+
+/* -------------------------------------------- */
+/*  Fog consistency (2026-12-04)                */
+/* -------------------------------------------- */
+// The five steps of the fog check on the litScene (a player's token "MMEG player"): unexplored (centre), the left edge seen,
+// left remembered (centre), the bottom edge seen (two edges), bottom remembered (centre), the left edge, into the margin, back.
+//   G.fogMoves()                       [[atMs, fn]] for recReal / stepRun
+//   await G.stepRun(steps, ms)         the ticker stepped at 60 Hz with gl.finish() each frame (a hidden pane's throttled frames
+//                                      do not matter) -> CPU ms of each frame
+
+export function fogMoves() {
+  const r = canvas.dimensions.sceneRect, doc = canvas.scene.tokens.getName("MMEG player");
+  const mv = (x, y) => () => { doc.update({ x: r.x + x, y: r.y + y }, { animation: { duration: 1000 } }); };
+  return [[500, mv(60, 492)], [6000, mv(748, 492)], [12000, mv(900, 944)], [18000, mv(748, 492)], [24000, mv(60, 492)], [28000, mv(-200, 492)], [33000, mv(60, 492)]];
+}
+
+export async function stepRun(steps, ms) {
+  const T = canvas.app.ticker, was = T.started, gl = canvas.app.renderer.gl;
+  const todo = [...steps].sort((a, b) => a[0] - b[0]), fr = [];
+  T.stop();
+  const t0 = performance.now();
+  let next = t0;
+  try {
+    while (performance.now() - t0 < ms) {
+      while (todo.length && performance.now() - t0 >= todo[0][0]) { const [, fn] = todo.shift(); try { fn(); } catch (e) { console.warn("stepRun", e); } }
+      const a = performance.now();
+      T.update(a); gl.finish();
+      fr.push(performance.now() - a);
+      next += 1000 / 60;
+      while (performance.now() < next) await tick_();
+    }
+  } finally { if (was) T.start(); }
+  return fr;
+}

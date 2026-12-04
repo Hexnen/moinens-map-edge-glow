@@ -69,7 +69,9 @@ are kept on Save.
   tiles, tokens, drawings and weather, lit by Foundry (darkness, light colour, coloration, animation) and covered by this
   client's fog. The grid, token borders, names, rulers and controls are drawn after it, so they never colour the glow.
 - The copy is box-filtered down to 256 px and read back **asynchronously** (behind a fence, a frame or two later: no
-  stall on the main thread); the edge bands are cut from it on the CPU (about 1.7 ms a read). Changes fade over
+  stall on the main thread); the edge bands are cut from it on the CPU (about 2 ms a read). A player's vision over the
+  edge (512 point tests, 1 to 3 ms) is tested again only after Foundry refreshed the vision (a token moved, a door, a
+  light), not on every read. Changes fade over
   *Smoothing*, so a flickering torch makes the glow breathe instead of flash.
 - **Colours are averaged as they look** (OKLab, a perceptual colour space), not as light: each edge segment, the blur along
   the edge and the background. The background takes the **typical** edge, the middle fifth of the segments by lightness,
