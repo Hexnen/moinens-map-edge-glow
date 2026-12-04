@@ -138,7 +138,8 @@ export function glCounts() {
     overInRendered: (canvas.visibility?.parent?.children ?? []).filter((c) => c.name === `${ID}-over`).length,
     beyondInRendered: (canvas.visibility?.parent?.children ?? []).filter((c) => c.name === `${ID}-beyond`).length,
     seenInRendered: (canvas.visibility?.parent?.children ?? []).filter((c) => c.name === `${ID}-seen`).length,
-    lightInIllumination: (canvas.effects?.illumination?.lights?.children ?? []).filter((c) => c.name === `${ID}-light`).length,
+    lightInEffects: (canvas.effects?.children ?? []).filter((c) => c.name === `${ID}-light`).length,
+    clipped: (API().debug().clip?.held?.size ?? 0),
     tickers: canvas.app.ticker.count,
     stats: { ...API().debug().stats, analyseMs: undefined, bakeMs: undefined }
   };

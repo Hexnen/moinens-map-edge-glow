@@ -49,7 +49,7 @@ are kept on Save.
 - The visible level's background picture is read once per change on the GPU: box-filtered down to at most 256 px and
   read back (no canvas tainting, works with pictures from any host). Black or white border bars are cut off first.
 - Flat modes set the colour in Foundry's `configureCanvasEnvironment` hook. Lighting and darkness work on it as on the
-  default grey.
+  default grey (only the edge glow keeps Foundry's lighting on the map).
 - The edge glow bakes a small 512 x 3 edge texture (the map's perimeter; rows are blur levels) and draws one mesh around
   the map over the whole padding (past the glow's reach it shows the background colour, so the glow has no outer edge;
   linear and exponential falloffs end flat). The mesh sits under the map in the primary group, so fog of war treats it
@@ -81,17 +81,25 @@ are kept on Save.
   player cannot see, never colours that player's glow. The GM sees every edge as the GM's view shows it.
 - Only the part of the map's edge on screen is read; the edges off screen keep their last colours (and fade to the map
   picture's colours the same way).
-- The glow in the padding (layer A, under the map in the primary group) goes through Foundry's lighting and the primary
-  group's ambience filter, which would darken an already lit colour a second time. A light mesh in Foundry's
-  illumination layer raises the padding's illumination to what the glow needs, and the glow undoes the ambience filter,
-  so the padding, the glow past the padding (layer C) and the glow over the fog (layer B) show the same colour, at every
-  darkness: no band where they meet. Foundry's own lights that reach into the padding still light it, as a surface of
-  the background's daylight colour (the way Foundry lights its own grey there), never brighter than that.
+- **The padding is the glow's alone**, like the wall behind a TV with a backlight: while the edge glow runs, Foundry's
+  lighting stays on the map. Its light circles, colours, darkness sources, the scene's darkness and vision effects are
+  drawn only over the map's own pixels (each of Foundry's effect layers gets the screen rectangle of the map, snapped to
+  the pixels the map covers, as its filter area), so a torch or a lamp at the edge no longer spills a disc into the
+  padding: the glow shows it, through the edge it lights. The glow's night darkness comes from the edge as seen. With the
+  glow off (or the module disabled) everything is as Foundry draws it again.
+- **Tokens and tiles in the padding** stay visible. They are lit by the glow itself (a small pass over the padding only):
+  as bright as the glow there looks against the background's daylight colour, never darker than an unlit spot of the
+  map, fully lit under global light. A token's own light or a light placed in the padding lights nothing there. For a
+  player whose token stands in the padding, the fog and vision work as usual (only what the token sees is shown).
+- The glow in the padding (layer A, under the map in the primary group) still passes the primary group's ambience
+  filter and that pass; it undoes both, so the padding, the glow past the padding (layer C) and the glow over the fog
+  (layer B) show the same colour at every darkness: no band where they meet.
 - Foundry outlines the canvas rectangle (scene + padding) with a dark line; while the glow runs that line is not drawn
   (the glow would show it as a dark band). The map's own outline stays. It comes back with the glow off.
 - Measured cost (1600 x 900, RTX 3070 Ti, ANGLE D3D11): the copy 0.013 ms GPU (0.034 ms at 2x pixel density) on a read
   frame only, the reduction about 0.1 ms GPU, 1.7 ms CPU after the read, nothing on other frames; layer A 0.07 ms
-  (0.16 ms at 2x), the light mesh 0.003 ms, layer C 0.016 ms (0.05 ms at 2x) a frame.
+  (0.16 ms at 2x), the padding's light 0.01 ms, layer C 0.016 ms (0.05 ms at 2x) a frame. Keeping Foundry's lighting on
+  the map saves about 0.02 to 0.03 ms of GPU a frame zoomed out (its filters skip the padding).
 - *The map picture* as the source works as before: the map picture and its tiles, unlit, multiplied by the scene's
   darkness.
 

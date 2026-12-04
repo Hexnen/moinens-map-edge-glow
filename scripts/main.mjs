@@ -12,12 +12,15 @@
 //   The seen source (the glow's default, seen.mjs): every 1 / liveHz s the board's picture as THIS client sees it (lit, with
 //   tiles, tokens, drawings, weather, under its fog) is copied small in the middle of a frame and the glow takes the colours of
 //   the map's edge from it; edges off screen or hidden from a player keep what was seen there last, fading into the map picture
-//   under the scene's darkness. Its colours are lit already: layer A escapes Foundry's lighting through mesh L (glow-mesh.mjs).
+//   under the scene's darkness. Its colours are lit already.
+//   The margin is the glow's alone (a TV backlight): while layer A runs, Foundry's lighting is kept on the map's pixels
+//   (margin.mjs), the padding is lit only by the glow's own pass L (glow-mesh.mjs).
 // Everything is per client and deterministic (every client computes the same), nothing is written to the server unless the
 // GM saves a fixed colour in a scene.
 import { MODULE_ID, MODES, PRESETS, QUALITIES, LIVE, SOURCES, TRANSITION_RANGE, LIVE_HZ_RANGE, SMOOTH_RANGE, PRESET_VALUES, resolve, cleanFlag, cleanGlow, cleanTone, flatColors, flatHexFor, labOfHex, falloffIndex, ease, layerFor, outside, nextRead, toned, ambienceAt } from "./core.mjs";
 import { analyse, edgesOf, bakeEdge, seenEdges, bandPoint, mergeSeen, scaleEdges, edgesLab, newHold, pictureRect } from "./analyse.mjs";
 import { SeenCapture } from "./seen.mjs";
+import { MapClip } from "./margin.mjs";
 import { GlowMesh, EdgeTextures } from "./glow-mesh.mjs";
 import { MapSource, sourceSide, tilesOver, damageLayer, hasVideo } from "./source.mjs";
 import { readTextureAsync, forgetTexture, disposeReader, mixOklab, fromOklab, hex, deltaE, sampleAt, srgbToLinear, VERSION as COLOR_VERSION } from "./shared/color/index.mjs";
@@ -44,7 +47,8 @@ const state = {
   over: null,           // layer B: GlowMesh over the fog outside the map (players on token-vision scenes), or null
   beyond: null,         // layer C: GlowMesh past the canvas rectangle (where Foundry draws nothing), or null
   border: null,         // Foundry's canvas-rectangle outline while hidden under the glow: {style, alpha} (its own alpha), or null
-  light: null,          // the seen source: mesh L in the illumination layer's lights (layer A escapes Foundry's lighting), or null
+  light: null,          // mesh L (always with A): the padding's light, a MULTIPLY pass in the effects group, or null
+  clip: new MapClip(),  // Foundry's effect layers kept on the map's pixels while A runs (margin.mjs)
   seen: null,           // the seen source: {cap: SeenCapture, hold, busy, next, tick, merged} while the glow reads the screen
   edges: null,          // EdgeTextures both layers read (glow mode), or null
   edgeData: null,       // the bake on them
@@ -311,6 +315,7 @@ function destroyBeyond() {
 }
 
 function destroyLight() {
+  state.clip.uninstall();
   if (!state.light) return;
   state.light.destroy();
   state.light = null;
@@ -395,16 +400,29 @@ function lighting() {
   return { illum, force, amb };
 }
 
-/** Mesh L (always with A): in the illumination layer's lights, the same rect as layer A; put back after each lighting refresh. */
+/**
+ * Foundry's effect layers: each composites its own filter over the board (the background alterations through three containers
+ * of their own: vision, preferred vision, lighting; then illumination, coloration, darkness)
+ */
+const effectLayers = () => {
+  const E = canvas.effects, B = E?.background;
+  return E ? [B?.vision, B?.visionPreferred, B?.lighting, E.illumination, E.coloration, E.darkness].filter(Boolean) : [];
+};
+
+/**
+ * Mesh L (always with A): the padding's light, a MULTIPLY pass in the effects group right after Foundry's illumination, the same
+ * rects as layer A; and Foundry's effect layers kept on the map (margin.mjs), so the padding is lit by the glow alone.
+ */
 function ensureLight(d) {
-  const lights = canvas.effects?.illumination?.lights, dims = canvas.dimensions;
-  if (!lights || !dims) { destroyLight(); return; }
+  const fx = canvas.effects, dims = canvas.dimensions;
+  if (!fx?.illumination || !dims) { destroyLight(); return; }
   if (!state.light || state.light.destroyed) {
     state.light = new GlowMesh(ensureEdges(), { light: true });
     stats.lights++;
   }
   const L = state.light;
-  if (L.mesh.parent !== lights) lights.addChild(L.mesh);
+  placeAfter(fx, fx.illumination, L.mesh);
+  state.clip.install(effectLayers());
   L.setRect(dims.sceneRect, d.glow.reach * dims.size, dims.rect);
   L.setLook({ base: state.shownHex || undefined, strength: d.glow.strength, falloff: falloffIndex(d.glow.falloff), seen: state.edgesLit, ambient: ambientNow(), ...lighting() });
   L.amount = state.mesh?.amount ?? 1;
@@ -535,10 +553,11 @@ function fadeOver(to) {
   startTicker();
 }
 
-/** layers A and C are not drawn while layer B covers them fully (they would be under the fog anyway) */
+/** layers A (and its light L) and C are not drawn while layer B covers them fully (they would be under the fog anyway) */
 function syncHidden() {
   const covered = !!(state.over && !state.over.destroyed && state.over.alpha >= 1);
   if (state.mesh && !state.mesh.destroyed) state.mesh.mesh.renderable = !covered;
+  if (state.light && !state.light.destroyed) state.light.mesh.renderable = !covered;
   if (state.beyond && !state.beyond.destroyed) state.beyond.mesh.renderable = !covered;
 }
 
@@ -992,7 +1011,7 @@ function api() {
     /** dev: counters and timings; the meshes (A, B, C), the layer, the cache, live */
     debug: () => ({ stats, cache: [...cache.keys()], shown: state.shownHex, mesh: state.mesh, over: state.over, beyond: state.beyond, layer: state.layer, anim: !!state.anim,
       ticking: !!state.tick, live: { ...state.live, entry: !!state.liveEntry, source: state.source }, colorLib: COLOR_VERSION,
-      light: state.light, seen: state.seen, edgesLit: state.edgesLit })
+      light: state.light, clip: state.clip, seen: state.seen, edgesLit: state.edgesLit })
   };
 }
 
@@ -1028,11 +1047,6 @@ Hooks.on("initializeCanvasEnvironment", () => {
   const a = ambientNow(), l = lighting();
   for (const f of frames()) f.setLook({ ambient: a });
   for (const m of [state.mesh, state.light]) if (m && !m.destroyed) m.setLook({ ambient: a, ...l });
-});
-// Foundry empties the illumination layer's lights on every lighting refresh and adds its sources back: mesh L too
-Hooks.on("lightingRefresh", () => {
-  const L = state.light, lights = canvas.effects?.illumination?.lights;
-  if (L && !L.destroyed && lights && L.mesh.parent !== lights) lights.addChild(L.mesh);
 });
 // live: tiles (a drawn tile has its texture), moinen-maps' damage
 const onTile = (x) => { const doc = x?.document ?? x; if (doc?.parent?.id === canvas?.scene?.id) scheduleRead("tile"); };
