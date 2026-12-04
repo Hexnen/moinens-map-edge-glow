@@ -71,6 +71,10 @@ are kept on Save.
 - The copy is box-filtered down to 256 px and read back **asynchronously** (behind a fence, a frame or two later: no
   stall on the main thread); the edge bands are cut from it on the CPU (about 1.7 ms a read). Changes fade over
   *Smoothing*, so a flickering torch makes the glow breathe instead of flash.
+- **Colours are averaged as they look** (OKLab, a perceptual colour space), not as light: each edge segment, the blur along
+  the edge and the background. The background takes the **typical** edge, the middle fifth of the segments by lightness,
+  so a dark night map with a few lamps at its edges gets a dark background while each lamp still tints its own part of
+  the glow (measured: the linear mean gave a 48 grey-green where the edge looked about 31; now about 31).
 - **Vision:** a player's glow only uses what that player sees. Each edge segment is tested against the player's vision
   (`canvas.visibility.testVisibility`); a segment not seen keeps its last seen colour for a moment, then fades over ~4 s
   into the map picture's own colours under the scene's darkness. A light behind a wall, or a lamp carried by a token the
@@ -81,7 +85,8 @@ are kept on Save.
   group's ambience filter, which would darken an already lit colour a second time. A light mesh in Foundry's
   illumination layer raises the padding's illumination to what the glow needs, and the glow undoes the ambience filter,
   so the padding, the glow past the padding (layer C) and the glow over the fog (layer B) show the same colour, at every
-  darkness: no band where they meet. Foundry's own lights that reach into the padding still light it.
+  darkness: no band where they meet. Foundry's own lights that reach into the padding still light it, as a surface of
+  the background's daylight colour (the way Foundry lights its own grey there), never brighter than that.
 - Foundry outlines the canvas rectangle (scene + padding) with a dark line; while the glow runs that line is not drawn
   (the glow would show it as a dark band). The map's own outline stays. It comes back with the glow off.
 - Measured cost (1600 x 900, RTX 3070 Ti, ANGLE D3D11): the copy 0.013 ms GPU (0.034 ms at 2x pixel density) on a read
