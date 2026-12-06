@@ -101,6 +101,15 @@ export function cleanFlag(raw) {
   return { mode: pick(r.mode, MODES, ""), preset: pick(r.preset, PRESETS, ""), color: cleanHex(r.color) };
 }
 
+/**
+ * A Level's flag over its scene's (Foundry v14 keeps a picture per Level): each field the Level sets wins, an empty one ("as the
+ * scene") takes the scene's. Same shape as cleanFlag; resolve() takes the result as its flag.
+ */
+export function mergeFlags(sceneFlag, levelFlag) {
+  const s = cleanFlag(sceneFlag), l = cleanFlag(levelFlag);
+  return { mode: l.mode || s.mode, preset: l.preset || s.preset, color: l.color || s.color };
+}
+
 /** The glow options of a preset ("custom" = the world's custom values). */
 export function glowOf(preset, custom) {
   return preset in PRESET_VALUES ? { ...PRESET_VALUES[preset] } : cleanGlow(custom);

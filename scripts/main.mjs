@@ -21,7 +21,7 @@
 //   (margin.mjs), the padding is lit only by the glow's own pass L (glow-mesh.mjs).
 // Everything is per client and deterministic (every client computes the same), nothing is written to the server unless the
 // GM saves a fixed colour in a scene.
-import { MODULE_ID, MODES, FLAT_MODES, PRESETS, QUALITIES, LIVE, SOURCES, TRANSITION_RANGE, LIVE_HZ_RANGE, SMOOTH_RANGE, PRESET_VALUES, resolve, cleanFlag, cleanGlow, cleanTone, flatColors, flatHexFor, labOfHex, falloffIndex, ease, layerFor, outside, ownOutsideOf, nextRead, toned, ambienceAt } from "./core.mjs";
+import { MODULE_ID, MODES, FLAT_MODES, PRESETS, QUALITIES, LIVE, SOURCES, TRANSITION_RANGE, LIVE_HZ_RANGE, SMOOTH_RANGE, PRESET_VALUES, resolve, cleanFlag, mergeFlags, cleanGlow, cleanTone, flatColors, flatHexFor, labOfHex, falloffIndex, ease, layerFor, outside, ownOutsideOf, nextRead, toned, ambienceAt } from "./core.mjs";
 import { analyse, edgesOf, bakeEdge, seenEdges, bandPoint, mergeSeen, scaleEdges, edgesLab, newHold, pictureRect, litShare, inVisionOnly, exploredAnalysis, SEGMENTS } from "./analyse.mjs";
 import { SeenCapture } from "./seen.mjs";
 import { MapClip } from "./margin.mjs";
@@ -71,6 +71,7 @@ const state = {
   source: null,         // live: MapSource (its RenderTexture)
   live: { timer: 0, pendingAt: null, last: null, nextTick: 0, tick: null, settle: 0 },
   preview: null,        // {sceneId, flag}: a SceneConfig tab's unsaved values (this client only)
+  levelPreview: null,   // {levelId, flag}: a LevelConfig's unsaved values (this client only)
   worldPreview: null,   // the glow settings window's unsaved values (this client only)
   videoTimer: null,
   warned: new Set()
@@ -88,10 +89,15 @@ function worldNow() {
 }
 const clientNow = () => ({ enabled: get("enabled") !== false, quality: get("quality"), liveHz: get("liveHz") });
 
-/** What this client shows on `scene` (default the board's) */
-export function decision(scene = canvas?.scene) {
-  const flag = state.preview && state.preview.sceneId === scene?.id ? state.preview.flag : scene?.flags?.[MODULE_ID];
-  return resolve({ world: worldNow(), flag, client: clientNow() });
+/** The Level a scene is seen on: the board's viewed Level for the board's scene, else the one it opens on */
+const levelOf = (scene) => (!scene ? null : scene.id === canvas?.scene?.id ? canvas.level : (scene.initialLevel ?? scene.firstLevel ?? null));
+
+/** What this client shows on `scene` (default the board's) seen on `level` (default levelOf): the Level's flag over the scene's */
+export function decision(scene = canvas?.scene, level = levelOf(scene)) {
+  const sp = state.preview, lp = state.levelPreview;
+  const sceneFlag = sp && sp.sceneId === scene?.id ? sp.flag : scene?.flags?.[MODULE_ID];
+  const levelFlag = lp && lp.levelId === level?.id ? lp.flag : level?.flags?.[MODULE_ID];
+  return resolve({ world: worldNow(), flag: mergeFlags(sceneFlag, levelFlag), client: clientNow() });
 }
 
 function registerSettings() {
@@ -1098,12 +1104,19 @@ function onUpdateScene(scene, changes) {
   else if ("tokenVision" in changes) onLayerChange();
 }
 
-/** a SceneConfig tab's unsaved values (null = the saved ones again) */
-export function setPreview(scene, flag) {
-  const next = flag ? { sceneId: scene.id, flag: cleanFlag(flag) } : null;
-  if (!next && !state.preview) return;
-  state.preview = next;
-  if (scene.id === canvas?.scene?.id) refresh("preview");
+/** a SceneConfig tab's or a LevelConfig's unsaved values (doc: the Scene or the Level; null = the saved ones again) */
+export function setPreview(doc, flag) {
+  const isLevel = doc?.documentName === "Level";
+  const key = isLevel ? "levelPreview" : "preview";
+  const next = flag ? (isLevel ? { levelId: doc.id, flag: cleanFlag(flag) } : { sceneId: doc.id, flag: cleanFlag(flag) }) : null;
+  if (!next && !state[key]) return;
+  state[key] = next;
+  if (isLevel ? doc.id === canvas?.level?.id : doc.id === canvas?.scene?.id) refresh("preview");
+}
+
+function onUpdateLevel(level, changes) {
+  if (!canvas?.ready || level.id !== canvas.level?.id) return;
+  if (foundry.utils.hasProperty(changes, `flags.${MODULE_ID}`) || foundry.utils.hasProperty(changes, `flags.-=${MODULE_ID}`)) refresh("flag");
 }
 
 /** the glow settings window's unsaved values (null = the saved ones again) */
@@ -1112,10 +1125,13 @@ export function setWorldPreview(values) {
   refresh("preview");
 }
 
-/** The colours of a scene's map for the configuration tab and the API: {primary, secondary, average (each {hex}), edge: Uint8Array | null, src} */
-export async function colorsOf(scene = canvas?.scene, { glow = null, tone = null } = {}) {
+/**
+ * The colours of a scene's map for the configuration tab and the API: {primary, secondary, average (each {hex}), edge:
+ * Uint8Array | null, src}. level: which of the scene's Levels (default levelOf: the board's viewed one, else the opening one).
+ */
+export async function colorsOf(scene = canvas?.scene, { glow = null, tone = null, level = levelOf(scene) } = {}) {
   if (!scene) return null;
-  const onBoard = scene.id === canvas?.scene?.id;
+  const onBoard = scene.id === canvas?.scene?.id && (!level || level.id === canvas.level?.id);
   let entry = null, src = "";
   if (onBoard) {
     src = canvas.level?.background?.src ?? "";
@@ -1123,14 +1139,13 @@ export async function colorsOf(scene = canvas?.scene, { glow = null, tone = null
     if (mesh && !mesh.destroyed) entry = await entryOfTextureAsync(mesh.texture, src);
   }
   else {
-    const level = scene.initialLevel ?? scene.firstLevel ?? null;
     src = level?.background?.src ?? "";
     if (src) {
       try { entry = await entryOfTextureAsync(await foundry.canvas.loadTexture(src), src); } catch (e) { warnOnce("preview read", e); }
     }
   }
   if (!entry) return { src, primary: null, secondary: null, average: null, edge: null };
-  const d = decision(scene);
+  const d = decision(scene, level);
   const colors = flatColors(entry.an, tone ?? d.tone);
   const dims = onBoard ? canvas.dimensions.sceneRect : { width: scene.width ?? entry.pix.w, height: scene.height ?? entry.pix.h };
   const edge = bakeOf(entry, glow ?? d.glow, dims.width, dims.height);
@@ -1196,6 +1211,7 @@ Hooks.on("canvasReady", () => {
   afterFrame(() => refresh("ready"));
 });
 Hooks.on("updateScene", onUpdateScene);
+Hooks.on("updateLevel", onUpdateLevel);
 Hooks.on("canvasTearDown", () => { if (!game.ready) return; for (const e of cache.values()) if (e.video) cache.delete(e.key); });
 // layer B: the user's own tokens in / out of the padding. Where they are DRAWN (ownOutside): updateToken comes at the start of a
 // move (the document still at its start), so the layer is checked again on each refresh of an own token's position, every

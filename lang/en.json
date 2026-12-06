@@ -88,5 +88,9 @@
   "MMEG.Scene.Preview": "Colours of this map",
   "MMEG.Scene.PreviewHint": "Click a colour to fix it for this scene. The strip shows the glow's edge colours round the map (from the top-left corner, clockwise), near the map on top, far below.",
   "MMEG.Scene.UseColor": "Use this colour",
-  "MMEG.Scene.NoMap": "This scene has no map picture that can be read: Foundry's colour stays."
+  "MMEG.Scene.NoMap": "This scene has no map picture that can be read: Foundry's colour stays.",
+  "MMEG.Level.Intro": "The colour around this level's map. Empty fields: as in the scene's Edge glow tab. Changes show at once on this screen while this level is the one shown; Save keeps them.",
+  "MMEG.Level.Scene": "As in the scene",
+  "MMEG.Level.ColorHint": "Empty: the scene's fixed colour, else picked from this level's map. A colour here is used on this level instead.",
+  "MMEG.Level.PreviewHint": "Click a colour to fix it for this level. The strip shows the glow's edge colours round this level's map (from the top-left corner, clockwise), near the map on top, far below."
 }

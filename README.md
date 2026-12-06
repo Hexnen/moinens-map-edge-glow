@@ -44,6 +44,10 @@ fixed colour with an eyedropper (click it, then click the map: its colour there,
 and swatches of the map's colours (click one to fix it) with a strip of the glow's edge colours. Changes preview live and
 are kept on Save.
 
+**Per level:** each level's configuration (Foundry v14 keeps a map picture per level) has the same fields in an *Edge glow*
+section, "as in the scene" by default. A field a level sets wins over the scene's while that level is the one shown (a fixed
+colour picked for one level's map does not have to fit another's).
+
 ## How it works
 
 - The visible level's background picture is read once per change on the GPU: box-filtered down to at most 256 px and
@@ -169,10 +173,11 @@ outside the map only**:
 
 `game.modules.get("moinens-map-edge-glow").api`:
 
-- `colorsOf(scene?)` → `Promise<{primary, secondary, average, edge}>`: the toned colours (`{hex, lab}`) of a scene's map
+- `colorsOf(scene?, {level?})` → `Promise<{primary, secondary, average, edge}>`: the toned colours (`{hex, lab}`) of a scene's
+  map (the level shown on the board, else the one the scene opens on, or `level`)
 - `rebake()`: read the board's map again and redraw
 - `setMode(mode)`: GM, the world's mode
-- `decision(scene?)`: what this client shows on a scene (mode, glow options, live, layer rules)
+- `decision(scene?, level?)`: what this client shows on a scene seen on a level (mode, glow options, live, layer rules)
 
 ## Development
 

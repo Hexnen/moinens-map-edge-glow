@@ -1,7 +1,7 @@
 // node dev/test-core.mjs — modes, presets, cleaning, the world -> scene -> client merge, the flat colours, falloff curves
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { MODES, SOURCES, FADE_END_FROM, PRESET_VALUES, GLOW_RANGES, LIVE, EVENT_GAP_MS, resolve, cleanFlag, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex, layerFor, outside, ownOutsideOf, nextRead, smoothShare, ambienceAt } from "../scripts/core.mjs";
+import { MODES, SOURCES, FADE_END_FROM, PRESET_VALUES, GLOW_RANGES, LIVE, EVENT_GAP_MS, resolve, cleanFlag, mergeFlags, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex, layerFor, outside, ownOutsideOf, nextRead, smoothShare, ambienceAt } from "../scripts/core.mjs";
 import { toOklab, toOklch, hex, fromOklab } from "../scripts/shared/color/index.mjs";
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
@@ -219,6 +219,17 @@ t("ambienceAt: Foundry's ambience filter parameters (what layer A undoes)", () =
   const b = ambienceAt({ ...u, baseIntensity: 0.5, darkIntensity: 1, baseLuminosity: 0.5, darkSaturation: -1, darkShadows: 1 }, true, 1);
   assert.deepEqual(b.tint, [0.06, 0, 1]); assert.equal(b.v[3], 1); assert.equal(b.v[1], -1); assert.ok(Math.abs(b.v[2] - 0.15) < 1e-9);
   assert.ok(Math.abs(ambienceAt({ ...u, cycle: false, baseLuminosity: 0.5 }, true, 1).v[0] - 0.6) < 1e-9, "no cycle: base only, x1.2");
+});
+
+t("a Level's flag over its scene's: a field the Level sets wins, an empty one is the scene's", () => {
+  assert.deepEqual(mergeFlags(null, null), { mode: "", preset: "", color: "" });
+  assert.deepEqual(mergeFlags({ mode: "glow", preset: "vivid", color: "#112233" }, null), { mode: "glow", preset: "vivid", color: "#112233" });
+  assert.deepEqual(mergeFlags({ mode: "glow", preset: "vivid", color: "#112233" }, { mode: "average", preset: "", color: "" }), { mode: "average", preset: "vivid", color: "#112233" });
+  assert.deepEqual(mergeFlags({ mode: "glow" }, { color: "#AABBCC", preset: "nonsense" }), { mode: "glow", preset: "", color: "#aabbcc" });
+  const world = { mode: "primary", preset: "natural" };
+  const d = resolve({ world, flag: mergeFlags({ mode: "secondary", color: "#010203" }, { mode: "glow", preset: "subtle" }) });
+  assert.equal(d.mode, "glow"); assert.equal(d.preset, "subtle"); assert.equal(d.color, "#010203");
+  assert.equal(resolve({ world, flag: mergeFlags(null, {}) }).mode, "primary", "neither sets it: the world's");
 });
 
 console.log(`test-core: ${n} passed`);

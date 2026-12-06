@@ -88,5 +88,9 @@
   "MMEG.Scene.Preview": "Kolory tej mapy",
   "MMEG.Scene.PreviewHint": "Kliknij kolor, żeby go ustalić dla tej sceny. Pasek pokazuje kolory krawędzi poświaty wokół mapy (od lewego górnego rogu, zgodnie z ruchem wskazówek zegara): przy mapie u góry, daleko na dole.",
   "MMEG.Scene.UseColor": "Użyj tego koloru",
-  "MMEG.Scene.NoMap": "Ta scena nie ma obrazu mapy, który da się odczytać: zostaje kolor Foundry."
+  "MMEG.Scene.NoMap": "Ta scena nie ma obrazu mapy, który da się odczytać: zostaje kolor Foundry.",
+  "MMEG.Level.Intro": "Kolor wokół mapy tego poziomu. Puste pola: jak w zakładce Poświata sceny. Zmiany widać od razu na tym ekranie, gdy ten poziom jest pokazany; Zapisz je utrwala.",
+  "MMEG.Level.Scene": "Jak w scenie",
+  "MMEG.Level.ColorHint": "Pusty: stały kolor sceny, a bez niego kolor z mapy tego poziomu. Kolor tutaj zostaje użyty na tym poziomie zamiast niego.",
+  "MMEG.Level.PreviewHint": "Kliknij kolor, żeby go ustalić dla tego poziomu. Pasek pokazuje kolory krawędzi poświaty wokół mapy tego poziomu (od lewego górnego rogu, zgodnie z ruchem wskazówek zegara): przy mapie u góry, daleko na dole."
 }
