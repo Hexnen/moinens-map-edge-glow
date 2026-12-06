@@ -1,7 +1,7 @@
 // node dev/test-margin.mjs — the map's device pixels as a filter frame (margin.mjs pixelFrame): exactly the pixels whose
 // centres lie in the map, unchanged by PIXI's roundFrame, clipped to the target, at DPR 1 / 2 and through an SMAA-like target
 import assert from "node:assert/strict";
-import { pixelFrame } from "../scripts/margin.mjs";
+import { pixelFrame, farPad } from "../scripts/margin.mjs";
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
 const screen = (w, h) => ({ sf: { x: 0, y: 0, width: w, height: h }, df: { x: 0, y: 0, width: w, height: h } });
@@ -48,5 +48,28 @@ t("a target with its own frames (a filter texture round the stage): device = ((g
   const dev = (g, o) => (g - o) * 2;
   assert.ok(Math.abs(dev(f.x, 20) - Math.ceil(dev(100, 20) - 0.5)) < 1e-6);
   assert.ok(Math.abs(dev(f.x + f.width, 20) - Math.ceil(dev(400.3, 20) - 0.5)) < 1e-6);
+});
+// the composite of a filter drawn at k x the target's resolution reads the last device pixel (centre w - 0.5) bilinearly from texels
+// floor((w - 0.5) k - 0.5) and the next; ceil(w k) texels are drawn. Every texel that read touches must be drawn (live 2026-12-06:
+// at half resolution an even-wide frame lost half the darkness of the map's last column, a bright line on the right / bottom edges)
+const reads = (w, k) => Math.floor((w - 0.5) * k - 0.5) + 1;   // index of the second texel read
+t("farPad: the fewest device px that make the last pixel's read land on drawn texels", () => {
+  for (const k of [0.5, 0.25, 0.625 / 1.25, 1 / 3]) for (let w = 1; w < 200; w++) {
+    const e = farPad(w, k);
+    assert.ok(Math.ceil((w + e) * k - 1e-9) > reads(w, k), `w ${w} k ${k} e ${e}`);
+    if (e > 0) assert.ok(Math.ceil((w + e - 1) * k - 1e-9) <= reads(w, k), `w ${w} k ${k}: ${e} is not the fewest`);
+  }
+  assert.equal(farPad(100, 0.5), 1); assert.equal(farPad(101, 0.5), 0);   // even: one px; odd: the half texel is already drawn
+  assert.equal(farPad(100, 1), 0); assert.equal(farPad(100), 0); assert.equal(farPad(0, 0.5), 0);
+});
+
+t("a half-resolution layer: the frame's right / bottom ends grow by farPad, the left / top ends stay; clipped to the target", () => {
+  const m = { a: 1, d: 1, tx: 0, ty: 0 };
+  const f1 = pixelFrame({ x: 10, y: 20, width: 100.3, height: 51.2 }, m, { ...screen(400, 300), res: 1 }, 1);
+  const f2 = pixelFrame({ x: 10, y: 20, width: 100.3, height: 51.2 }, m, { ...screen(400, 300), res: 1 }, 0.5);
+  assert.deepEqual(f1, { x: 10, y: 20, width: 100, height: 51 });
+  assert.deepEqual(f2, { x: 10, y: 20, width: 101, height: 51 });   // 100 wide (even): +1; 51 high (odd): as it is
+  const f3 = pixelFrame({ x: 300, y: 0, width: 100, height: 10 }, m, { ...screen(400, 300), res: 1 }, 0.5);
+  assert.equal(f3.x + f3.width, 400);                                // the screen's edge: never past the target
 });
 console.log(`test-margin: ${n} passed`);
