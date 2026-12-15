@@ -16,7 +16,9 @@
 //   B, "frame": players over the fog. A child of the rendered group right after the visibility group (over the fog, under the
 //      interface: grid, drawings, templates, token borders), 4 quads covering everything outside the map (far out), multiplied
 //      by the scene's ambient colour itself (darkness), alpha-blended so it can fade when a player's token walks into the padding.
-//   Every layer draws the same final colour: the map source's colours times the scene's ambient (darkness), the seen source's
+//   Every layer draws the same final colour, dithered once, into 8 bits: A divides and dithers so that the board holds, after L's
+//   multiply, exactly the levels C and B write (paddingOut below; two independent roundings left a step at the reach and a
+//   darker canvas rectangle). That colour: the map source's colours times the scene's ambient (darkness), the seen source's
 //   (the edge as lit on screen, seen.mjs) as they are. The margin is the glow's alone (owner 2026-12-04, a TV backlight): while A
 //   runs, Foundry's lighting (illumination with darkness and every light, coloration, darkness sources, vision alterations) is
 //   kept on the map's own pixels (margin.mjs MapClip), so no light circle or darkness of Foundry's draws in the padding. Layer A
@@ -107,6 +109,12 @@ float fall(float t) {
   return (exp(-3.0 * t) - 0.0497871) / (1.0 - 0.0497871) * end;
 }
 
+// 0..1 rounding offset of this pixel: noise with the dither on, 0.5 (plain rounding) without
+float dither() {
+  // (kept off 0 and 1: an exact level stays that level despite the float's last bit)
+  return uDither > 0.5 ? 0.001 + 0.998 * fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) : 0.5;
+}
+
 void main() {
   vec2 p = vPos;
   float x0 = uRect.x, y0 = uRect.y, x1 = uRect.z, y1 = uRect.w;
@@ -141,6 +149,10 @@ void main() {
     col = pow(lin, vec3(1.0 / 2.2));
   }
   col *= uAmbient;
+  // the background itself lands on an exact 8-bit level (moved by at most half of one, less under the glow): it needs no dither,
+  // so A inside primary stays equal to C outside it even where a filter on primary (a blur) averages the dither away
+  vec3 bg = base * uAmbient;
+  col += (floor(bg * 255.0 + 0.5) / 255.0 - bg) * (1.0 - k);
   if (uOut > 0.5) {
     // the padding's light (L multiplies the board there; Foundry's lighting stays on the map, margin.mjs): at least the scene's
     // ambient (a token in the padding never darker than an unlit spot of the map), at least the glow's brightest channel (so
@@ -152,11 +164,17 @@ void main() {
     float cmax = max(col.r, max(col.g, col.b)), imax = max(uIllum.r, max(uIllum.g, uIllum.b));
     float alb = clamp(max(uBase.r, max(uBase.g, uBase.b)), 1.0 / 255.0, 1.0);
     float need = uForce > 0.5 ? 1.0 : min(1.0, max(max(cmax / dim, cmax / alb), imax));
+    // L multiplies an 8-bit board: need is one of its levels (rounded up), so A divides by exactly what L applies
+    need = max(ceil(need * 255.0 - 0.001), 1.0) / 255.0;
     if (uOut < 1.5) { gl_FragColor = vec4(vec3(need), 1.0); return; }
-    col = unAmbience(clamp(col / max(need, 1.0 / 255.0), 0.0, 1.0));
+    // the dither belongs to what is seen: first the level the board shows (as C and B round it), then the 8-bit value that L's
+    // multiply turns into it (need <= 1: every level is reachable). Dithered before the multiply, its rounding undid the dither.
+    vec3 shown = floor(col * 255.0 + dither()) / 255.0;
+    col = floor(clamp(shown / need, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+    gl_FragColor = vec4(unAmbience(col) * uAlpha, uAlpha);
+    return;
   }
-  float n = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-  col += (n - 0.5) / 255.0 * uDither;
+  col += (dither() - 0.5) / 255.0;
   gl_FragColor = vec4(col * uAlpha, uAlpha);
 }`;
 
@@ -183,6 +201,17 @@ export function perimeterPos(px, py, [x0, y0, x1, y1], rho) {
     s = c + (2 * Math.min(1, Math.max(0, f / (Math.PI / 2))) - 1) * rho;
   }
   return { d, s };
+}
+
+/**
+ * The end of the shader for layers A and L, in JS (tests), in 8-bit levels: colour (0..1) is what the padding shall show, need
+ * L's multiplier before rounding, n the pixel's dither (0..1; 0.5 without). -> {need (L's level / 255), a (A's level), shown}:
+ * L turns A's level into round(a x need) = shown = floor(colour x 255 + n), what layers C and B round colour to.
+ */
+export function paddingOut(colour, need, n = 0.5) {
+  const m = Math.max(Math.ceil(need * 255 - 0.001), 1) / 255;
+  const shown = Math.floor(colour * 255 + n);
+  return { need: m, a: Math.floor(Math.min(1, shown / 255 / m) * 255 + 0.5), shown };
 }
 
 /**

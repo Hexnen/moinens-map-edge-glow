@@ -2,7 +2,7 @@
 // blur, tone, separate sides) and the shader's perimeter walk (its JS twin): continuous, agrees with the bake's
 import assert from "node:assert/strict";
 import { analyse, edgesOf, bakeEdge, perimeterAt, crop, blurLoop, blurRadii, EDGE_N, EDGE_ROWS, SEGMENTS, pictureRect, seenEdges, bandPoint, mergeSeen, scaleEdges, edgesLab, newHold, holdShare, litShare, inVisionOnly, exploredAnalysis, BG_TRIM } from "../scripts/analyse.mjs";
-import { perimeterPos, ringRects, ringGeometry, frameReach } from "../scripts/glow-mesh.mjs";
+import { perimeterPos, ringRects, ringGeometry, frameReach, paddingOut } from "../scripts/glow-mesh.mjs";
 import { toOklab, toOklch, linearToSrgb } from "../scripts/shared/color/index.mjs";
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
@@ -305,6 +305,22 @@ t("exploredAnalysis (a player's flat colours): only the explored cells count; no
   assert.deepEqual(e.an.trim, full.trim);
   grid.fill(1);
   assert.deepEqual(exploredAnalysis(m, full.trim, grid, gw, gh).an.mean, full.mean, "all explored: the map's own");
+});
+
+t("paddingOut (layers A and L): after L's multiply the board holds the levels layers C and B write, whatever the ambient; no step where need crosses a level", () => {
+  for (let k = 64; k <= 255; k++) for (let c = 0; c < 200; c += 0.37) {
+    const colour = c / 255, need = k / 255;
+    if (colour > need) continue;                                   // need >= the glow's brightest channel
+    for (const noise of [0, 0.31, 0.5, 0.999]) {
+      const o = paddingOut(colour, need, noise);
+      assert.equal(Math.round(o.a * o.need), o.shown, `need ${k} colour ${c} noise ${noise}`);
+      assert.equal(o.shown, Math.floor(c + noise));
+    }
+  }
+  // the owner's case (2026-12-14): background 56.31 under need 0.988: the mean stays 56.31 (before: flat 56, a rectangle)
+  let sum = 0;
+  for (let i = 0; i < 1000; i++) sum += Math.round(paddingOut(56.31 / 255, 56.31 / 57, (i + 0.5) / 1000).a * 252 / 255);
+  assert.ok(Math.abs(sum / 1000 - 56.31) < 0.01, `mean ${sum / 1000}`);
 });
 
 console.log(`test-analyse: ${n} passed`);
