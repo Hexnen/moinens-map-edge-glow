@@ -177,11 +177,11 @@ const reading = new Map();
  * The analysis of a texture, from the cache. A miss (or fresh) starts the read (async: no readback stall on the main thread)
  * and returns what the cache has meanwhile (null the first time); `then` runs when the read is in (the board: a refresh).
  */
-export function entryOfTexture(tex, src = "", { fresh = false, cachedOnly = false, then = null } = {}) {
+export function entryOfTexture(tex, src = "", { fresh = false, cachedOnly = false, then = null, failed = null } = {}) {
   if (!tex || tex === PIXI.Texture.EMPTY || !tex.baseTexture?.valid) return null;
   const key = keyOf(src, tex), had = cache.get(key) ?? null;
   if (had && !fresh) { cache.delete(key); cache.set(key, had); return had; }
-  if (!cachedOnly) entryOfTextureAsync(tex, src, { fresh }).then((e) => { if (e && then) then(e); });
+  if (!cachedOnly) entryOfTextureAsync(tex, src, { fresh }).then((e) => { if (e) then?.(e); else failed?.(); });
   return had;
 }
 
@@ -212,7 +212,15 @@ function entryNow({ fresh = false, cachedOnly = false } = {}) {
   const sceneId = canvas.scene?.id;
   // the board's map read in: show it (the scene is still the same)
   const then = () => { if (canvas?.ready && canvas.scene?.id === sceneId) refresh(fresh ? "reread" : "ready"); };
-  return entryOfTexture(mesh.texture, canvas.level?.background?.src ?? "", { fresh, cachedOnly, then });
+  // a first read that gave nothing: drop the colour kept meanwhile ("unread": no new read, so no retry loop)
+  const failed = () => { if (!fresh && canvas?.ready && canvas.scene?.id === sceneId) refresh("unread"); };
+  return entryOfTexture(mesh.texture, canvas.level?.background?.src ?? "", { fresh, cachedOnly, then, failed });
+}
+
+/** is the board's map picture being read now (entryNow just started it)? */
+function mapPending() {
+  const mesh = background();
+  return !!mesh && !mesh.destroyed && mesh.visible && reading.has(keyOf(canvas.level?.background?.src ?? "", mesh.texture));
 }
 
 /** The baked edge texture of an entry for these glow options and map size (cached per entry) */
@@ -641,7 +649,9 @@ function frame() {
 export function refresh(reason = "api") {
   if (!canvas?.ready || !canvas.scene) return;
   try {
-    const t = targetNow(), d = t.d, live = reason === "live";
+    const t = targetNow({ cachedOnly: reason === "unread" }), d = t.d, live = reason === "live";
+    // a map not read yet: what onConfigure put on the board (the previous scene's colour) stays until the read is in
+    if (!t.hex && !t.entry && d.mode !== "off" && reason !== "unread" && mapPending()) return;
     if (!t.hex) {
       // Foundry's own colour again (mode off, the client switched off, no map)
       const had = !!state.shownHex || !!state.mesh || !!state.over || !!state.beyond;
