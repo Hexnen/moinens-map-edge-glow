@@ -116,6 +116,22 @@ export function glowOf(preset, custom) {
 }
 
 /**
+ * The world settings a Save of the glow window writes (pure). shown: {preset, glow, tone} as the window showed them when first
+ * drawn (glow = glowOf(preset, the stored glow): the sliders); form: the cleaned form values. Only what the GM changed since is
+ * written, so a value another GM (or another tab) saved meanwhile is not put back to this window's copy, and an untouched custom
+ * glow is not replaced by a preset's slider values. -> {preset?, glow?, tone?}
+ */
+export function glowWrites(shown, form) {
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const out = {};
+  /* a changed preset takes the sliders with it (a switch to custom keeps the values the sliders showed) */
+  if (shown?.preset !== form.preset || !same(cleanGlow(shown?.glow), cleanGlow(form.glow))) out.glow = cleanGlow(form.glow);
+  if (!same(cleanTone(shown?.tone), cleanTone(form.tone))) out.tone = cleanTone(form.tone);
+  if (shown?.preset !== form.preset) out.preset = form.preset;
+  return out;
+}
+
+/**
  * What this client shows on a scene. world {mode, preset, glow, tone, transitionMs}, flag (cleanFlag), client {enabled,
  * quality}. -> {mode, preset, glow, tone, color, transitionMs, fellBack}. A client switched off shows Foundry's colour; a
  * low-quality client shows the glow's flat fallback (average: no mesh, no per-frame cost).

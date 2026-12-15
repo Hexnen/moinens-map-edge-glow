@@ -1,7 +1,7 @@
 // node dev/test-core.mjs — modes, presets, cleaning, the world -> scene -> client merge, the flat colours, falloff curves
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { MODES, SOURCES, FADE_END_FROM, PRESET_VALUES, GLOW_RANGES, LIVE, EVENT_GAP_MS, resolve, cleanFlag, mergeFlags, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex, layerFor, outside, ownOutsideOf, nextRead, smoothShare, ambienceAt } from "../scripts/core.mjs";
+import { MODES, SOURCES, FADE_END_FROM, PRESET_VALUES, GLOW_RANGES, LIVE, EVENT_GAP_MS, resolve, cleanFlag, mergeFlags, cleanGlow, cleanTone, cleanHex, glowOf, flatColors, flatHexFor, falloff, falloffIndex, ease, labOfHex, layerFor, outside, ownOutsideOf, nextRead, smoothShare, ambienceAt, glowWrites } from "../scripts/core.mjs";
 import { toOklab, toOklch, hex, fromOklab } from "../scripts/shared/color/index.mjs";
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
@@ -230,6 +230,20 @@ t("a Level's flag over its scene's: a field the Level sets wins, an empty one is
   const d = resolve({ world, flag: mergeFlags({ mode: "secondary", color: "#010203" }, { mode: "glow", preset: "subtle" }) });
   assert.equal(d.mode, "glow"); assert.equal(d.preset, "subtle"); assert.equal(d.color, "#010203");
   assert.equal(resolve({ world, flag: mergeFlags(null, {}) }).mode, "primary", "neither sets it: the world's");
+});
+
+t("BH6-EG1: the glow window's Save writes only what the GM changed since it was drawn", () => {
+  const custom = cleanGlow({ ...PRESET_VALUES.natural, reach: 9 });
+  const shown = { preset: "natural", glow: glowOf("natural", custom), tone: cleanTone({}) };
+  // nothing touched: nothing written (another GM's tone / custom glow saved meanwhile stays)
+  assert.deepEqual(glowWrites(shown, { preset: "natural", glow: { ...PRESET_VALUES.natural }, tone: cleanTone({}) }), {});
+  // only the tone changed: only the tone (the stored custom glow is not replaced by the natural sliders)
+  const tone = cleanTone({ lMin: 0.12, lMax: 0.3, sat: 0.9 });
+  assert.deepEqual(glowWrites(shown, { preset: "natural", glow: { ...PRESET_VALUES.natural }, tone }), { tone });
+  // a preset chosen: the preset and its sliders
+  assert.deepEqual(glowWrites(shown, { preset: "vivid", glow: { ...PRESET_VALUES.vivid }, tone: cleanTone({}) }), { glow: cleanGlow(PRESET_VALUES.vivid), preset: "vivid" });
+  // a switch to custom with the sliders as shown: the shown sliders are what custom keeps
+  assert.deepEqual(glowWrites(shown, { preset: "custom", glow: { ...PRESET_VALUES.natural }, tone: cleanTone({}) }), { glow: cleanGlow(PRESET_VALUES.natural), preset: "custom" });
 });
 
 console.log(`test-core: ${n} passed`);

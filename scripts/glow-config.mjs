@@ -1,7 +1,7 @@
 // The GM's glow settings window (module settings > "Edge glow settings"): the preset, and under "More" every glow option
 // (editing one switches the preset to Custom) plus the flat modes' toning. Every change shows at once on this client (a
 // preview, nothing written); Save writes the world settings, closing without Save puts the saved look back.
-import { MODULE_ID, PRESETS, FALLOFFS, SIDES, GLOW_RANGES, TONE_RANGES, PRESET_VALUES, cleanGlow, cleanTone, glowOf } from "./core.mjs";
+import { MODULE_ID, PRESETS, FALLOFFS, SIDES, GLOW_RANGES, TONE_RANGES, PRESET_VALUES, cleanGlow, cleanTone, glowOf, glowWrites } from "./core.mjs";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 const L = (k) => game.i18n.localize(k);
@@ -26,6 +26,8 @@ export class GlowConfig extends HandlebarsApplicationMixin(ApplicationV2) {
 
   /** the values the window shows (the saved ones on first render) */
   #values = null;
+  /** the saved values as the window first showed them (glow: the sliders): Save writes only what differs from these */
+  #shown = null;
   /** "More" stays open across the re-render a preset change makes */
   #more = null;
 
@@ -37,6 +39,7 @@ export class GlowConfig extends HandlebarsApplicationMixin(ApplicationV2) {
   async _prepareContext(options) {
     const ctx = await super._prepareContext(options);
     const v = (this.#values ??= this.#saved());
+    if (!this.#shown) this.#shown = { preset: v.preset, glow: glowOf(v.preset, v.glow), tone: { ...v.tone } };
     const glow = glowOf(v.preset, v.glow);
     const opt = (list, prefix, sel) => list.map((value) => ({ value, label: L(`MMEG.${prefix}.${value}`), selected: value === sel }));
     return Object.assign(ctx, {
@@ -95,8 +98,7 @@ export class GlowConfig extends HandlebarsApplicationMixin(ApplicationV2) {
   static async #onSubmit(event, form, formData) {
     const o = foundry.utils.expandObject(formData.object);
     const preset = PRESETS.includes(o.preset) ? o.preset : "natural";
-    await game.settings.set(MODULE_ID, "glow", cleanGlow(o.glow));
-    await game.settings.set(MODULE_ID, "tone", cleanTone(o.tone));
-    await game.settings.set(MODULE_ID, "preset", preset);
+    const writes = glowWrites(this.#shown ?? this.#saved(), { preset, glow: o.glow, tone: o.tone });
+    for (const key of ["glow", "tone", "preset"]) if (key in writes) await game.settings.set(MODULE_ID, key, writes[key]);
   }
 }
