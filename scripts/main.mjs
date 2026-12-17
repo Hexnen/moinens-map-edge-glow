@@ -1111,7 +1111,8 @@ function onTearDownPrimary() {
 function onUpdateScene(scene, changes) {
   if (scene.id !== canvas?.scene?.id) return;
   if (foundry.utils.hasProperty(changes, `flags.${MODULE_ID}`) || foundry.utils.hasProperty(changes, `flags.-=${MODULE_ID}`)) refresh("flag");
-  else if ("tokenVision" in changes) onLayerChange();
+  // token vision switched: for a player it decides what is read (explored only, in vision only), not just the layer
+  else if ("tokenVision" in changes) { if (game.user?.isGM) onLayerChange(); else refresh("flag"); }
 }
 
 /** a SceneConfig tab's or a LevelConfig's unsaved values (doc: the Scene or the Level; null = the saved ones again) */
